@@ -24,6 +24,7 @@ import (
 func writeHTTPError(w http.ResponseWriter, err error) {
 
 	var notFoundError *apperrors.NotFoundError
+	var validationError *apperrors.ValidationError
 	var conflictError *apperrors.ConflictError
 	var badRequestError *apperrors.BadRequestError
 
@@ -34,6 +35,8 @@ func writeHTTPError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.As(err, &badRequestError):
 		status = http.StatusBadRequest
+	case errors.As(err, &validationError):
+		status = http.StatusUnprocessableEntity
 	case errors.As(err, &conflictError):
 		status = http.StatusConflict
 	default:
