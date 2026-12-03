@@ -11,6 +11,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkProposalExistByContract = `-- name: CheckProposalExistByContract :one
+SELECT COUNT(*) FROM proposals
+WHERE contract_id = $1
+AND status = 'open'
+`
+
+func (q *Queries) CheckProposalExistByContract(ctx context.Context, contractID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, checkProposalExistByContract, contractID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createProposal = `-- name: CreateProposal :one
 INSERT INTO proposals (
     contract_id,
@@ -19,9 +32,10 @@ INSERT INTO proposals (
     description,
     status,
     deadline,
-    requires_unanimous_approval
+    requires_unanimous_approval,
+    resolved_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, CASE WHEN $5 = 'approved' THEN NOW() END
 ) RETURNING id, contract_id, raised_by, title, description, status, deadline, requires_unanimous_approval, created_at, resolved_at
 `
 
@@ -91,6 +105,28 @@ func (q *Queries) GetProposal(ctx context.Context, id pgtype.UUID) (Proposal, er
 		&i.CreatedAt,
 		&i.ResolvedAt,
 	)
+	return i, err
+}
+
+const getProposalDraftState = `-- name: GetProposalDraftState :one
+SELECT EXISTS (
+    SELECT 1 FROM proposals
+    WHERE proposals.contract_id = $1 AND status = 'open'
+) AS has_open_proposal, EXISTS (
+    SELECT 1 FROM consumer_registrations
+    WHERE consumer_registrations.contract_id = $1 AND status = 'approved'
+) AS has_consumers
+`
+
+type GetProposalDraftStateRow struct {
+	HasOpenProposal bool
+	HasConsumers    bool
+}
+
+func (q *Queries) GetProposalDraftState(ctx context.Context, contractID pgtype.UUID) (GetProposalDraftStateRow, error) {
+	row := q.db.QueryRow(ctx, getProposalDraftState, contractID)
+	var i GetProposalDraftStateRow
+	err := row.Scan(&i.HasOpenProposal, &i.HasConsumers)
 	return i, err
 }
 

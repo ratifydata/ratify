@@ -24,6 +24,7 @@ import (
 	"github.com/ratifydata/ratify/internal/contract"
 	"github.com/ratifydata/ratify/internal/db"
 	sqlc "github.com/ratifydata/ratify/internal/db/generated"
+	"github.com/ratifydata/ratify/internal/proposal"
 	"github.com/ratifydata/ratify/internal/schema"
 )
 
@@ -43,6 +44,7 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 	orgTeamAccess := access.NewTeam(queries)
 	members := access.NewMember(queries)
 
+	proposals := proposal.New(pool)
 	contractApi := contract.New(pool, cfg.EncryptionKey)
 
 	// Health check endpoint.
@@ -61,6 +63,7 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 		r.Get("/teams/{id}/members", listTeamMembersHandler(members))
 		r.Delete("/teams/{id}/members/{userID}", removeTeamMemberHandler(members))
 		r.Post("/contracts", createContract(contractApi))
+		r.Post("/proposals", draftProposal(proposals))
 		r.Post("/contracts/{id}/activate", activateContract(contractApi))
 		r.Patch("/contracts/{id}/deprecate", deprecateContract(contractApi))
 		r.Get("/contracts/{id}", getContract(contractApi))
