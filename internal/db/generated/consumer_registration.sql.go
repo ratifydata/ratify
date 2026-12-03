@@ -66,6 +66,18 @@ func (q *Queries) DeleteConsumerRegistration(ctx context.Context, id pgtype.UUID
 	return err
 }
 
+const getConsumerCountByContractID = `-- name: GetConsumerCountByContractID :one
+SELECT COUNT(*) FROM consumer_registrations WHERE contract_id = $1
+AND status = 'approved'
+`
+
+func (q *Queries) GetConsumerCountByContractID(ctx context.Context, contractID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getConsumerCountByContractID, contractID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const getConsumerRegistration = `-- name: GetConsumerRegistration :one
 SELECT id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at FROM consumer_registrations
 WHERE id = $1

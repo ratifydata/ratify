@@ -1,0 +1,127 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/ratifydata/ratify/internal/proposal"
+
+	sqlc "github.com/ratifydata/ratify/internal/db/generated"
+	"github.com/ratifydata/ratify/internal/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDraftProposal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires PostgreSQL containers")
+	}
+	db, err := testutil.InitializePostgresContainer()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		db.Internal.Pool.Close()
+		require.NoError(t, db.External.DB.Close())
+		testutil.TerminateContainer(db.Internal.Container, db.External.Container)
+	})
+	q := sqlc.New(db.Internal.Pool)
+	ctx := t.Context()
+	org, err := q.CreateOrganization(ctx, sqlc.CreateOrganizationParams{Name: "Drafts", Slug: "drafts"})
+	require.NoError(t, err)
+	user, err := q.CreateUser(ctx, sqlc.CreateUserParams{OrgID: org.ID, Email: "producer@example.com", IsActive: true})
+	require.NoError(t, err)
+	team, err := q.CreateTeam(ctx, sqlc.CreateTeamParams{OrgID: org.ID, Name: "Producers"})
+	require.NoError(t, err)
+	connection, err := q.CreateDatabaseConnection(ctx, sqlc.CreateDatabaseConnectionParams{
+		OrgID: org.ID, PasswordEncrypted: []byte("encrypted"), Nonce: []byte("nonce"),
+	})
+	require.NoError(t, err)
+	params := sqlc.CreateContractParams{OrgID: org.ID, ConnectionID: connection.ID, ProducerTeamID: team.ID, Status: "draft"}
+	inactive, err := q.CreateContract(ctx, params)
+	require.NoError(t, err)
+	params.Status = "active"
+	active, err := q.CreateContract(ctx, params)
+	require.NoError(t, err)
+	ctx = context.WithValue(context.WithValue(ctx, "OrgID", org.ID), "UserID", user.ID)
+	handler := draftProposal(proposal.New(db.Internal.Pool))
+	draft := proposal.DraftProposal{ContractID: inactive.ID, Title: "Update orders", Deadline: time.Now().Add(48 * time.Hour),
+		Changes: []proposal.Change{{ChangeType: "add_column", AffectedElement: "note"}, {ChangeType: "remove_column", AffectedElement: "old_note"}}}
+	post := func(id pgtype.UUID, body []byte) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/contracts/"+id.String()+"/proposals", bytes.NewReader(body)).WithContext(ctx)
+		r.SetPathValue("id", id.String())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec
+	}
+	body, err := json.Marshal(draft)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusConflict, post(inactive.ID, body).Code)
+	draft.ContractID = active.ID
+	for _, remaining := range []time.Duration{23 * time.Hour, 31 * 24 * time.Hour} {
+		draft.Deadline = time.Now().Add(remaining)
+		body, err = json.Marshal(draft)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusUnprocessableEntity, post(active.ID, body).Code)
+	}
+	draft.Deadline = time.Now().Add(48 * time.Hour)
+	body, err = json.Marshal(draft)
+	require.NoError(t, err)
+	rec := post(active.ID, body)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var response struct {
+		Body struct {
+			ID      pgtype.UUID      `json:"id"`
+			Status  string           `json:"status"`
+			Changes []map[string]any `json:"changes"`
+		} `json:"body"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	require.Equal(t, "approved", response.Body.Status)
+	require.Len(t, response.Body.Changes, 2)
+	require.Equal(t, "additive", response.Body.Changes[0]["classification"])
+	require.Equal(t, "breaking", response.Body.Changes[1]["classification"])
+	proposals, err := q.ListProposalsByContract(ctx, active.ID)
+	require.NoError(t, err)
+	require.Len(t, proposals, 1)
+	approved := proposals[0]
+	require.Equal(t, approved.ID, response.Body.ID)
+	require.Equal(t, "approved", approved.Status)
+	require.True(t, approved.ResolvedAt.Valid)
+	require.True(t, approved.RequiresUnanimousApproval)
+	changes, err := q.ListProposalChangesByProposal(ctx, approved.ID)
+	require.NoError(t, err)
+	require.Len(t, changes, 2)
+	require.Equal(t, "additive", changes[0].Classification)
+	require.Equal(t, "breaking", changes[1].Classification)
+	events, err := q.ListAuditEventsByOrg(ctx, org.ID)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, "proposal.raised", events[0].EventType)
+	require.Equal(t, approved.ID, events[0].EntityID)
+	require.Equal(t, user.ID, events[0].ActorUserID)
+
+	consumer, err := q.CreateTeam(ctx, sqlc.CreateTeamParams{OrgID: org.ID, Name: "Consumers"})
+	require.NoError(t, err)
+	_, err = q.CreateConsumerRegistration(ctx, sqlc.CreateConsumerRegistrationParams{
+		ContractID: active.ID, ConsumerTeamID: consumer.ID, Status: "approved",
+	})
+	require.NoError(t, err)
+	draft.Changes = draft.Changes[:1]
+	body, err = json.Marshal(draft)
+	require.NoError(t, err)
+	results := make(chan int, 2)
+	for range 2 {
+		go func() { results <- post(active.ID, body).Code }()
+	}
+	require.ElementsMatch(t, []int{http.StatusCreated, http.StatusConflict}, []int{<-results, <-results})
+	proposals, err = q.ListProposalsByContract(ctx, active.ID)
+	require.NoError(t, err)
+	require.Len(t, proposals, 2)
+	require.Equal(t, "open", proposals[0].Status)
+	require.False(t, proposals[0].ResolvedAt.Valid)
+	require.False(t, proposals[0].RequiresUnanimousApproval)
+}

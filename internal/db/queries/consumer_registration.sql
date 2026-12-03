@@ -14,6 +14,10 @@ INSERT INTO consumer_registrations (
 SELECT * FROM consumer_registrations
 WHERE id = $1;
 
+-- name: GetConsumerCountByContractID :one
+SELECT COUNT(*) FROM consumer_registrations WHERE contract_id = $1
+AND status = 'approved';
+
 -- name: GetConsumerRegistrationByContractAndTeam :one
 SELECT * FROM consumer_registrations
 WHERE contract_id = $1
