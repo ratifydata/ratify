@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/ratifydata/ratify/internal/auth"
+	"github.com/ratifydata/ratify/internal/config"
 	"github.com/ratifydata/ratify/internal/contract"
 	sqlc "github.com/ratifydata/ratify/internal/db/generated"
 	"github.com/ratifydata/ratify/internal/schema"
@@ -363,6 +364,52 @@ func TestReadContractHandlers(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	t.Run("consumer routes", func(t *testing.T) {
+		cfg := &config.Config{JWTSecret: "test-consumers-secret"}
+		router := NewRouter(containers.Internal.Pool, cfg)
+		token, err := auth.GenerateJWT(uuid.New(), uuid.UUID(org.ID.Bytes), cfg.JWTSecret)
+		require.NoError(t, err)
+		send := func(method, path, body string, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, want, rec.Code, rec.Body.String())
+			return rec
+		}
+		path := "/api/v1/contracts/" + draft.ID.String() + "/consumers"
+		consumer, err := q.CreateTeam(t.Context(), sqlc.CreateTeamParams{OrgID: org.ID, Name: "Analytics"})
+		require.NoError(t, err)
+		send(http.MethodGet, "/api/v1/contracts/invalid/consumers", "", http.StatusBadRequest)
+		send(http.MethodDelete, path+"/invalid", "", http.StatusBadRequest)
+		send(http.MethodPost, path, `{"team_id":"invalid"}`, http.StatusBadRequest)
+		send(http.MethodPost, path, `{"contract_id":"`+uuid.NewString()+`","team_id":"`+consumer.ID.String()+`","usage_description":"Reports"}`, http.StatusCreated)
+		var response struct {
+			Body []contract.ConsumerRegistrationModel `json:"body"`
+		}
+		rec := send(http.MethodGet, path, "", http.StatusOK)
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+		require.Len(t, response.Body, 1)
+		require.Equal(t, draft.ID, response.Body[0].ContractID)
+		require.Equal(t, consumer.ID, response.Body[0].ConsumerTeamID)
+		require.Equal(t, "Analytics", response.Body[0].TeamDisplayName)
+		require.Equal(t, "pending", response.Body[0].Status)
+		registrationID := response.Body[0].ID.String()
+		rec = send(http.MethodGet, path+"/"+registrationID, "", http.StatusOK)
+		assertTeamResponse(t, rec, http.StatusOK, Response{Status: "ok", Body: contract.GetConsumer{ConsumerRegistrationModel: response.Body[0]}})
+		send(http.MethodGet, path+"/invalid", "", http.StatusBadRequest)
+		send(http.MethodGet, "/api/v1/contracts/invalid/consumers/"+registrationID, "", http.StatusBadRequest)
+		send(http.MethodGet, path+"/"+uuid.NewString(), "", http.StatusNotFound)
+		send(http.MethodGet, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+registrationID, "", http.StatusNotFound)
+		send(http.MethodDelete, path+"/"+response.Body[0].ID.String(), "", http.StatusNotFound)
+		send(http.MethodDelete, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+consumer.ID.String(), "", http.StatusNotFound)
+		rec = send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusNoContent)
+		require.Empty(t, rec.Body.String())
+		stored, err := q.GetConsumerRegistration(t.Context(), response.Body[0].ID)
+		require.NoError(t, err)
+		require.Equal(t, "deregistered", stored.Status)
+	})
 	t.Run("get contract", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/contracts/"+draft.ID.String(), nil).WithContext(ctx)
 		req.SetPathValue("id", draft.ID.String())
