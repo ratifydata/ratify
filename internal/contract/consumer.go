@@ -198,27 +198,26 @@ func (c *ConsumerApi) DeregisterTeam(ctx context.Context, contractID, teamID pgt
 	if err != nil {
 		return err
 	}
-	rows, err := c.db.DeregisterContractConsumerTeam(ctx, sqlc.DeregisterContractConsumerTeamParams{
-		OrgID: orgID, ContractID: contractID, TeamID: teamID,
-	})
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
-		return &apperrors.NotFoundError{Err: errors.New("consumer registration not found")}
-	}
+	return pgx.BeginFunc(ctx, c.transactions, func(tx pgx.Tx) error {
+		q := c.db.WithTx(tx)
+		rows, err := q.DeregisterContractConsumerTeam(ctx, sqlc.DeregisterContractConsumerTeamParams{
+			OrgID: orgID, ContractID: contractID, TeamID: teamID,
+		})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return &apperrors.NotFoundError{Err: errors.New("consumer registration not found")}
+		}
 
-	err = audit.AddEvent(ctx, audit.Event{
-		OrgID:      orgID,
-		UserID:     userID,
-		ActorType:  audit.USER,
-		EventType:  "consumer.deregistered",
-		EntityType: "consumer_deregistration",
-		EntityID:   teamID,
-		EventData:  []byte("{}"),
+		return audit.AddEventWithQueries(ctx, q, audit.Event{
+			OrgID:      orgID,
+			UserID:     userID,
+			ActorType:  audit.USER,
+			EventType:  "consumer.deregistered",
+			EntityType: "consumer_deregistration",
+			EntityID:   teamID,
+			EventData:  []byte("{}"),
+		})
 	})
-	if err != nil {
-		return err
-	}
-	return nil
 }
