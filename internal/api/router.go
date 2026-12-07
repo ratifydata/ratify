@@ -19,11 +19,13 @@ import (
 	chiMiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/ratifydata/ratify/internal/access"
 	apiMiddleware "github.com/ratifydata/ratify/internal/api/middleware"
+	"github.com/ratifydata/ratify/internal/audit"
 	"github.com/ratifydata/ratify/internal/auth"
 	"github.com/ratifydata/ratify/internal/config"
 	"github.com/ratifydata/ratify/internal/contract"
 	"github.com/ratifydata/ratify/internal/db"
 	sqlc "github.com/ratifydata/ratify/internal/db/generated"
+	"github.com/ratifydata/ratify/internal/proposal"
 	"github.com/ratifydata/ratify/internal/schema"
 )
 
@@ -36,6 +38,10 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 	r.Use(chiMiddleware.Recoverer)
 
 	queries := sqlc.New(pool)
+
+	//Initialize Audit Events
+	audit.Init(queries)
+
 	authLogin := auth.NewUsernamePasswordAuth(queries)
 	apiKey := auth.NewAPIKey(queries)
 
@@ -43,7 +49,9 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 	orgTeamAccess := access.NewTeam(queries)
 	members := access.NewMember(queries)
 
+	proposals := proposal.New(pool)
 	contractApi := contract.New(pool, cfg.EncryptionKey)
+	consumers := contract.NewConsumer(pool)
 
 	// Health check endpoint.
 	r.Get("/health", healthHandler(pool))
@@ -61,10 +69,15 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 		r.Get("/teams/{id}/members", listTeamMembersHandler(members))
 		r.Delete("/teams/{id}/members/{userID}", removeTeamMemberHandler(members))
 		r.Post("/contracts", createContract(contractApi))
+		r.Post("/proposals", draftProposal(proposals))
 		r.Post("/contracts/{id}/activate", activateContract(contractApi))
 		r.Patch("/contracts/{id}/deprecate", deprecateContract(contractApi))
 		r.Get("/contracts/{id}", getContract(contractApi))
 		r.Get("/contracts", listContracts(contractApi))
+		r.Post("/contracts/{id}/consumers", registerConsumer(consumers))
+		r.Get("/contracts/{id}/consumers", listConsumers(consumers))
+		r.Get("/contracts/{id}/consumers/{consumerId}", getConsumer(consumers))
+		r.Delete("/contracts/{id}/consumers/{teamId}", deregisterConsumer(consumers))
 	}
 	r.Route("/api/cli/v1", func(r chi.Router) {
 		r.Use(apiMiddleware.ApiKeyAuthHandler(apiKey))
