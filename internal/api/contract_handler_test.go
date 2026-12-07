@@ -367,7 +367,9 @@ func TestReadContractHandlers(t *testing.T) {
 	t.Run("consumer routes", func(t *testing.T) {
 		cfg := &config.Config{JWTSecret: "test-consumers-secret"}
 		router := NewRouter(containers.Internal.Pool, cfg)
-		token, err := auth.GenerateJWT(uuid.New(), uuid.UUID(org.ID.Bytes), cfg.JWTSecret)
+		actor, err := q.CreateUser(ctx, sqlc.CreateUserParams{OrgID: org.ID, Email: "consumer@example.com", IsActive: true})
+		require.NoError(t, err)
+		token, err := auth.GenerateJWT(uuid.UUID(actor.ID.Bytes), uuid.UUID(org.ID.Bytes), cfg.JWTSecret)
 		require.NoError(t, err)
 		send := func(method, path, body string, want int) *httptest.ResponseRecorder {
 			t.Helper()
@@ -404,11 +406,25 @@ func TestReadContractHandlers(t *testing.T) {
 		send(http.MethodGet, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+registrationID, "", http.StatusNotFound)
 		send(http.MethodDelete, path+"/"+response.Body[0].ID.String(), "", http.StatusNotFound)
 		send(http.MethodDelete, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+consumer.ID.String(), "", http.StatusNotFound)
+		// A failed audit insert must roll back the registration update.
+		validToken := token
+		token, err = auth.GenerateJWT(uuid.New(), uuid.UUID(org.ID.Bytes), cfg.JWTSecret)
+		require.NoError(t, err)
+		send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusInternalServerError)
+		pending, err := q.GetConsumerRegistration(ctx, response.Body[0].ID)
+		require.NoError(t, err)
+		require.Equal(t, "pending", pending.Status)
+		token = validToken
 		rec = send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusNoContent)
 		require.Empty(t, rec.Body.String())
 		stored, err := q.GetConsumerRegistration(t.Context(), response.Body[0].ID)
 		require.NoError(t, err)
 		require.Equal(t, "deregistered", stored.Status)
+		events, err := q.ListAuditEventsByEntity(ctx, sqlc.ListAuditEventsByEntityParams{EntityType: "consumer_deregistration", EntityID: consumer.ID})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, actor.ID, events[0].ActorUserID)
+		require.Equal(t, "consumer.deregistered", events[0].EventType)
 	})
 	t.Run("get contract", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/contracts/"+draft.ID.String(), nil).WithContext(ctx)

@@ -33,8 +33,13 @@ type Event struct {
 }
 
 func AddEvent(ctx context.Context, event Event) error {
+	return AddEventWithQueries(ctx, db, event)
+}
+
+// AddEventWithQueries writes an event using the caller's database transaction.
+func AddEventWithQueries(ctx context.Context, queries *sqlc.Queries, event Event) error {
 	slog.Info("Adding new event", "event", event.EventType)
-	audit, err := db.CreateAuditEvent(ctx, sqlc.CreateAuditEventParams{
+	audit, err := queries.CreateAuditEvent(ctx, sqlc.CreateAuditEventParams{
 		OrgID:       event.OrgID,
 		ActorType:   string(event.ActorType),
 		ActorUserID: event.UserID,
