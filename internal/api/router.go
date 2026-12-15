@@ -70,6 +70,8 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 		r.Delete("/teams/{id}/members/{userID}", removeTeamMemberHandler(members))
 		r.Post("/contracts", createContract(contractApi))
 		r.Post("/proposals", draftProposal(proposals))
+		r.Get("/proposals", listProposals(proposals))
+		r.Get("/proposals/{id}", getProposal(proposals))
 		r.Post("/contracts/{id}/activate", activateContract(contractApi))
 		r.Patch("/contracts/{id}/deprecate", deprecateContract(contractApi))
 		r.Get("/contracts/{id}", getContract(contractApi))
