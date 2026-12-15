@@ -27,10 +27,22 @@ WHERE proposal_id = $1
 SELECT * FROM consumer_responses
 WHERE response_token_hash = $1;
 
--- name: ListConsumerResponsesByProposal :many
-SELECT * FROM consumer_responses
-WHERE proposal_id = $1
-ORDER BY created_at;
+
+-- name: ListProposalResponsesWithTeam :many
+SELECT r.id, r.consumer_team_id, t.name AS team_display_name,
+       r.response_type, r.rejection_reason, r.migration_days_requested,
+       r.migration_notes, r.submitted_via_link, r.responded_at, r.created_at
+FROM consumer_responses r
+JOIN teams t ON t.id = r.consumer_team_id
+JOIN proposals p ON p.id = r.proposal_id
+JOIN contracts c ON c.id = p.contract_id AND c.org_id = t.org_id
+WHERE r.proposal_id = sqlc.arg(proposal_id) AND c.org_id = sqlc.arg(org_id)
+  AND EXISTS (
+      SELECT 1 FROM team_members m
+      WHERE m.user_id = sqlc.arg(user_id) AND m.deleted_at IS NULL
+        AND m.team_id IN (c.producer_team_id, r.consumer_team_id)
+  )
+ORDER BY r.created_at, r.id;
 
 -- name: ListConsumerResponsesByTeam :many
 SELECT * FROM consumer_responses

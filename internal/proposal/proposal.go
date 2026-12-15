@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/ratifydata/ratify/internal/apperrors"
+	"github.com/ratifydata/ratify/internal/audit"
 	sqlc "github.com/ratifydata/ratify/internal/db/generated"
 	"github.com/ratifydata/ratify/internal/util"
 )
@@ -32,6 +33,37 @@ type DraftProposal struct {
 	Description string      `json:"description"`
 	Deadline    time.Time   `json:"deadline"`
 	Changes     []Change    `json:"changes"`
+}
+
+type ProposalModel struct {
+	ID                        pgtype.UUID        `json:"id"`
+	ContractID                pgtype.UUID        `json:"contract_id"`
+	ContractDisplayName       string             `json:"contract_display_name"`
+	ContractSchemaName        string             `json:"contract_schema_name"`
+	RaisedBy                  pgtype.UUID        `json:"raised_by"`
+	RaisedByEmail             string             `json:"raised_by_email"`
+	RaisedByDisplayName       string             `json:"raised_by_display_name"`
+	Title                     string             `json:"title"`
+	Description               string             `json:"description"`
+	Status                    string             `json:"status"`
+	Deadline                  pgtype.Timestamptz `json:"deadline"`
+	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
+	ResolvedAt                pgtype.Timestamptz `json:"resolved_at"`
+	RequiresUnanimousApproval bool               `json:"requires_unanimous_approval"`
+}
+
+type Changes struct {
+	ChangeType      string          `json:"change_type"`
+	Classification  string          `json:"classification"`
+	AffectedElement string          `json:"affected_element"`
+	BeforeValue     json.RawMessage `json:"before_value"`
+	AfterValue      json.RawMessage `json:"after_value"`
+}
+
+type GetProposalModel struct {
+	ProposalModel
+	Changes   []Changes          `json:"proposal_changes"`
+	Responses []ConsumerResponse `json:"responses"`
 }
 
 // Change describes an individual change to a contract element.
@@ -220,15 +252,16 @@ func (p *Proposal) DraftProposal(ctx context.Context, draft *DraftProposal) (*Cr
 	if err != nil {
 		return nil, err
 	}
-	_, err = transactional.db.CreateAuditEvent(ctx, sqlc.CreateAuditEventParams{
-		OrgID:       orgID,
-		ActorUserID: userID,
-		ActorType:   "user",
-		EventType:   "proposal.raised",
-		EntityType:  "proposal",
-		EntityID:    draftProposal.ID,
-		EventData:   bytes,
+
+	err = audit.AddEventWithQueries(ctx, transactional.db, audit.Event{
+		OrgID:      orgID,
+		ActorType:  audit.USER,
+		EventType:  "proposal.raised",
+		EntityType: "proposal",
+		EntityID:   draftProposal.ID,
+		EventData:  bytes,
 	})
+
 	if err != nil {
 		return nil, err
 	}
@@ -237,4 +270,73 @@ func (p *Proposal) DraftProposal(ctx context.Context, draft *DraftProposal) (*Cr
 	}
 	return result, err
 
+}
+
+func (p *Proposal) ListProposals(ctx context.Context, status string, contractId pgtype.UUID) ([]ProposalModel, error) {
+	orgId, err := util.ValidateOrgId(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	list, err := p.db.ListProposalsByOrg(ctx, sqlc.ListProposalsByOrgParams{
+		OrgID:      orgId,
+		Status:     status,
+		ContractID: contractId,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	proposals := make([]ProposalModel, 0, len(list))
+	for _, row := range list {
+		proposals = append(proposals, ProposalModel(row))
+	}
+	return proposals, nil
+}
+
+// GetProposal returns a proposal and its changes and consumer responses for the current organization.
+func (p *Proposal) GetProposal(ctx context.Context, id pgtype.UUID) (*GetProposalModel, error) {
+	orgID, err := util.ValidateOrgId(ctx)
+	if err != nil {
+		return nil, err
+	}
+	userID, err := util.ValidateUserId(ctx)
+	if err != nil {
+		return nil, err
+	}
+	row, err := p.db.GetProposalByOrg(ctx, sqlc.GetProposalByOrgParams{OrgID: orgID, ID: id})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, &apperrors.NotFoundError{Err: errors.New("proposal not found")}
+	}
+	if err != nil {
+		return nil, err
+	}
+	changes, err := p.db.ListProposalChangesByProposal(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	responses, err := p.db.ListProposalResponsesWithTeam(ctx, sqlc.ListProposalResponsesWithTeamParams{
+		ProposalID: id, OrgID: orgID, UserID: userID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := &GetProposalModel{
+		ProposalModel: ProposalModel(row),
+		Changes:       make([]Changes, 0, len(changes)),
+		Responses:     make([]ConsumerResponse, 0, len(responses)),
+	}
+	for _, change := range changes {
+		result.Changes = append(result.Changes, Changes{
+			ChangeType:      change.ChangeType,
+			Classification:  change.Classification,
+			AffectedElement: change.AffectedElement,
+			BeforeValue:     change.BeforeValue,
+			AfterValue:      change.AfterValue,
+		})
+	}
+	for _, response := range responses {
+		result.Responses = append(result.Responses, ConsumerResponse(response))
+	}
+	return result, nil
 }

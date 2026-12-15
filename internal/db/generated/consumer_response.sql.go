@@ -153,14 +153,14 @@ func (q *Queries) GetConsumerResponseByTokenHash(ctx context.Context, responseTo
 	return i, err
 }
 
-const listConsumerResponsesByProposal = `-- name: ListConsumerResponsesByProposal :many
+const listConsumerResponsesByTeam = `-- name: ListConsumerResponsesByTeam :many
 SELECT id, proposal_id, consumer_team_id, response_token_hash, response_type, rejection_reason, migration_days_requested, migration_notes, submitted_via_link, token_expires_at, responded_at, created_at FROM consumer_responses
-WHERE proposal_id = $1
-ORDER BY created_at
+WHERE consumer_team_id = $1
+ORDER BY created_at DESC
 `
 
-func (q *Queries) ListConsumerResponsesByProposal(ctx context.Context, proposalID pgtype.UUID) ([]ConsumerResponse, error) {
-	rows, err := q.db.Query(ctx, listConsumerResponsesByProposal, proposalID)
+func (q *Queries) ListConsumerResponsesByTeam(ctx context.Context, consumerTeamID pgtype.UUID) ([]ConsumerResponse, error) {
+	rows, err := q.db.Query(ctx, listConsumerResponsesByTeam, consumerTeamID)
 	if err != nil {
 		return nil, err
 	}
@@ -192,32 +192,60 @@ func (q *Queries) ListConsumerResponsesByProposal(ctx context.Context, proposalI
 	return items, nil
 }
 
-const listConsumerResponsesByTeam = `-- name: ListConsumerResponsesByTeam :many
-SELECT id, proposal_id, consumer_team_id, response_token_hash, response_type, rejection_reason, migration_days_requested, migration_notes, submitted_via_link, token_expires_at, responded_at, created_at FROM consumer_responses
-WHERE consumer_team_id = $1
-ORDER BY created_at DESC
+const listProposalResponsesWithTeam = `-- name: ListProposalResponsesWithTeam :many
+SELECT r.id, r.consumer_team_id, t.name AS team_display_name,
+       r.response_type, r.rejection_reason, r.migration_days_requested,
+       r.migration_notes, r.submitted_via_link, r.responded_at, r.created_at
+FROM consumer_responses r
+JOIN teams t ON t.id = r.consumer_team_id
+JOIN proposals p ON p.id = r.proposal_id
+JOIN contracts c ON c.id = p.contract_id AND c.org_id = t.org_id
+WHERE r.proposal_id = $1 AND c.org_id = $2
+  AND EXISTS (
+      SELECT 1 FROM team_members m
+      WHERE m.user_id = $3 AND m.deleted_at IS NULL
+        AND m.team_id IN (c.producer_team_id, r.consumer_team_id)
+  )
+ORDER BY r.created_at, r.id
 `
 
-func (q *Queries) ListConsumerResponsesByTeam(ctx context.Context, consumerTeamID pgtype.UUID) ([]ConsumerResponse, error) {
-	rows, err := q.db.Query(ctx, listConsumerResponsesByTeam, consumerTeamID)
+type ListProposalResponsesWithTeamParams struct {
+	ProposalID pgtype.UUID
+	OrgID      pgtype.UUID
+	UserID     pgtype.UUID
+}
+
+type ListProposalResponsesWithTeamRow struct {
+	ID                     pgtype.UUID
+	ConsumerTeamID         pgtype.UUID
+	TeamDisplayName        string
+	ResponseType           pgtype.Text
+	RejectionReason        pgtype.Text
+	MigrationDaysRequested pgtype.Int4
+	MigrationNotes         pgtype.Text
+	SubmittedViaLink       bool
+	RespondedAt            pgtype.Timestamptz
+	CreatedAt              pgtype.Timestamptz
+}
+
+func (q *Queries) ListProposalResponsesWithTeam(ctx context.Context, arg ListProposalResponsesWithTeamParams) ([]ListProposalResponsesWithTeamRow, error) {
+	rows, err := q.db.Query(ctx, listProposalResponsesWithTeam, arg.ProposalID, arg.OrgID, arg.UserID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ConsumerResponse
+	var items []ListProposalResponsesWithTeamRow
 	for rows.Next() {
-		var i ConsumerResponse
+		var i ListProposalResponsesWithTeamRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.ProposalID,
 			&i.ConsumerTeamID,
-			&i.ResponseTokenHash,
+			&i.TeamDisplayName,
 			&i.ResponseType,
 			&i.RejectionReason,
 			&i.MigrationDaysRequested,
 			&i.MigrationNotes,
 			&i.SubmittedViaLink,
-			&i.TokenExpiresAt,
 			&i.RespondedAt,
 			&i.CreatedAt,
 		); err != nil {

@@ -108,6 +108,62 @@ func (q *Queries) GetProposal(ctx context.Context, id pgtype.UUID) (Proposal, er
 	return i, err
 }
 
+const getProposalByOrg = `-- name: GetProposalByOrg :one
+SELECT p.id, p.contract_id,
+       c.display_name AS contract_display_name, c.schema_name AS contract_schema_name,
+       p.raised_by, u.email AS raised_by_email, u.display_name AS raised_by_display_name,
+       p.title, p.description, p.status, p.deadline, p.created_at, p.resolved_at,
+       p.requires_unanimous_approval
+FROM proposals p
+JOIN contracts c ON c.id = p.contract_id
+JOIN users u ON u.id = p.raised_by AND u.org_id = c.org_id
+WHERE c.org_id = $1 AND p.id = $2
+`
+
+type GetProposalByOrgParams struct {
+	OrgID pgtype.UUID
+	ID    pgtype.UUID
+}
+
+type GetProposalByOrgRow struct {
+	ID                        pgtype.UUID
+	ContractID                pgtype.UUID
+	ContractDisplayName       string
+	ContractSchemaName        string
+	RaisedBy                  pgtype.UUID
+	RaisedByEmail             string
+	RaisedByDisplayName       string
+	Title                     string
+	Description               string
+	Status                    string
+	Deadline                  pgtype.Timestamptz
+	CreatedAt                 pgtype.Timestamptz
+	ResolvedAt                pgtype.Timestamptz
+	RequiresUnanimousApproval bool
+}
+
+func (q *Queries) GetProposalByOrg(ctx context.Context, arg GetProposalByOrgParams) (GetProposalByOrgRow, error) {
+	row := q.db.QueryRow(ctx, getProposalByOrg, arg.OrgID, arg.ID)
+	var i GetProposalByOrgRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.ContractDisplayName,
+		&i.ContractSchemaName,
+		&i.RaisedBy,
+		&i.RaisedByEmail,
+		&i.RaisedByDisplayName,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.Deadline,
+		&i.CreatedAt,
+		&i.ResolvedAt,
+		&i.RequiresUnanimousApproval,
+	)
+	return i, err
+}
+
 const getProposalDraftState = `-- name: GetProposalDraftState :one
 SELECT EXISTS (
     SELECT 1 FROM proposals
@@ -156,6 +212,79 @@ func (q *Queries) ListProposalsByContract(ctx context.Context, contractID pgtype
 			&i.RequiresUnanimousApproval,
 			&i.CreatedAt,
 			&i.ResolvedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProposalsByOrg = `-- name: ListProposalsByOrg :many
+SELECT p.id, p.contract_id,
+       c.display_name AS contract_display_name, c.schema_name AS contract_schema_name,
+       p.raised_by, u.email AS raised_by_email, u.display_name AS raised_by_display_name,
+       p.title, p.description, p.status, p.deadline, p.created_at, p.resolved_at,
+       p.requires_unanimous_approval
+FROM proposals p
+JOIN contracts c ON c.id = p.contract_id
+JOIN users u ON u.id = p.raised_by AND u.org_id = c.org_id
+WHERE c.org_id = $1
+AND (COALESCE($2::text, '') = '' OR p.status = $2)
+AND ($3::uuid IS NULL OR p.contract_id = $3)
+ORDER BY p.created_at DESC, p.id DESC
+`
+
+type ListProposalsByOrgParams struct {
+	OrgID      pgtype.UUID
+	Status     string
+	ContractID pgtype.UUID
+}
+
+type ListProposalsByOrgRow struct {
+	ID                        pgtype.UUID
+	ContractID                pgtype.UUID
+	ContractDisplayName       string
+	ContractSchemaName        string
+	RaisedBy                  pgtype.UUID
+	RaisedByEmail             string
+	RaisedByDisplayName       string
+	Title                     string
+	Description               string
+	Status                    string
+	Deadline                  pgtype.Timestamptz
+	CreatedAt                 pgtype.Timestamptz
+	ResolvedAt                pgtype.Timestamptz
+	RequiresUnanimousApproval bool
+}
+
+func (q *Queries) ListProposalsByOrg(ctx context.Context, arg ListProposalsByOrgParams) ([]ListProposalsByOrgRow, error) {
+	rows, err := q.db.Query(ctx, listProposalsByOrg, arg.OrgID, arg.Status, arg.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListProposalsByOrgRow
+	for rows.Next() {
+		var i ListProposalsByOrgRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContractID,
+			&i.ContractDisplayName,
+			&i.ContractSchemaName,
+			&i.RaisedBy,
+			&i.RaisedByEmail,
+			&i.RaisedByDisplayName,
+			&i.Title,
+			&i.Description,
+			&i.Status,
+			&i.Deadline,
+			&i.CreatedAt,
+			&i.ResolvedAt,
+			&i.RequiresUnanimousApproval,
 		); err != nil {
 			return nil, err
 		}

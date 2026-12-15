@@ -65,6 +65,107 @@ func TestDraftProposal(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
+
+	t.Run("list proposals by contract and status", func(t *testing.T) {
+		draft := newDraft(t, "active")
+		created, err := service.DraftProposal(ctx, &draft)
+		require.NoError(t, err)
+
+		matching, err := service.ListProposals(ctx, "approved", draft.ContractID)
+		require.NoError(t, err)
+		require.Len(t, matching, 1)
+		require.Equal(t, created.ID, matching[0].ID)
+
+		byContract, err := service.ListProposals(ctx, "", draft.ContractID)
+		require.NoError(t, err)
+		require.Equal(t, matching, byContract)
+
+		wrongStatus, err := service.ListProposals(ctx, "open", draft.ContractID)
+		require.NoError(t, err)
+		require.Empty(t, wrongStatus)
+
+		byStatus, err := service.ListProposals(ctx, "approved", pgtype.UUID{})
+		require.NoError(t, err)
+		require.Contains(t, byStatus, matching[0])
+
+		unknownContract, err := service.ListProposals(ctx, "", created.ID)
+		require.NoError(t, err)
+		require.Empty(t, unknownContract)
+	})
+	t.Run("get proposal includes changes and responding team", func(t *testing.T) {
+		draft := newDraft(t, "active")
+		register(t, draft.ContractID)
+		created, err := service.DraftProposal(ctx, &draft)
+		require.NoError(t, err)
+		response, err := q.CreateConsumerResponse(ctx, sqlc.CreateConsumerResponseParams{
+			ProposalID: created.ID, ConsumerTeamID: consumer.ID,
+		})
+		require.NoError(t, err)
+
+		addMembership := func(teamID pgtype.UUID) {
+			t.Helper()
+			_, err := q.CreateTeamMember(ctx, sqlc.CreateTeamMemberParams{
+				UserID: user.ID, TeamID: teamID, Role: "member",
+			})
+			require.NoError(t, err)
+		}
+		addResponseTeam := func(name string) pgtype.UUID {
+			t.Helper()
+			team, err := q.CreateTeam(ctx, sqlc.CreateTeamParams{OrgID: org.ID, Name: name})
+			require.NoError(t, err)
+			_, err = q.CreateConsumerResponse(ctx, sqlc.CreateConsumerResponseParams{
+				ProposalID: created.ID, ConsumerTeamID: team.ID,
+			})
+			require.NoError(t, err)
+			return team.ID
+		}
+		assertVisibleTeams := func(want ...pgtype.UUID) {
+			t.Helper()
+			got, err := service.GetProposal(ctx, created.ID)
+			require.NoError(t, err)
+			var teams []pgtype.UUID
+			for _, response := range got.Responses {
+				teams = append(teams, response.ConsumerTeamID)
+			}
+			require.ElementsMatch(t, want, teams)
+		}
+		second := addResponseTeam("Analytics")
+		third := addResponseTeam("Reporting")
+		assertVisibleTeams()
+		addMembership(consumer.ID)
+		got, err := service.GetProposal(ctx, created.ID)
+		require.NoError(t, err)
+		require.Equal(t, created.ID, got.ID)
+		require.Equal(t, user.Email, got.RaisedByEmail)
+		require.Len(t, got.Changes, 1)
+		require.Equal(t, draft.Changes[0].AffectedElement, got.Changes[0].AffectedElement)
+		require.JSONEq(t, string(draft.Changes[0].AfterValue), string(got.Changes[0].AfterValue))
+		require.Len(t, got.Responses, 1)
+		require.Equal(t, response.ID, got.Responses[0].ID)
+		require.Equal(t, consumer.ID, got.Responses[0].ConsumerTeamID)
+		require.Equal(t, consumer.Name, got.Responses[0].TeamDisplayName)
+
+		addMembership(second)
+		assertVisibleTeams(consumer.ID, second)
+		addMembership(producer.ID)
+		assertVisibleTeams(consumer.ID, second, third)
+		_, err = q.RemoveTeamMember(ctx, sqlc.RemoveTeamMemberParams{TeamID: producer.ID, UserID: user.ID})
+		require.NoError(t, err)
+		assertVisibleTeams(consumer.ID, second)
+
+		viewer, err := q.CreateUser(ctx, sqlc.CreateUserParams{OrgID: org.ID, Email: "viewer@example.com", IsActive: true})
+		require.NoError(t, err)
+		_, err = q.CreateTeamMember(ctx, sqlc.CreateTeamMemberParams{TeamID: producer.ID, UserID: viewer.ID, Role: "member"})
+		require.NoError(t, err)
+		producerView, err := service.GetProposal(context.WithValue(ctx, "UserID", viewer.ID), created.ID)
+		require.NoError(t, err)
+		require.Len(t, producerView.Responses, 3)
+
+		other, err := q.CreateOrganization(ctx, sqlc.CreateOrganizationParams{Name: "Other", Slug: "other"})
+		require.NoError(t, err)
+		_, err = service.GetProposal(context.WithValue(ctx, "OrgID", other.ID), created.ID)
+		require.ErrorAs(t, err, new(*apperrors.NotFoundError))
+	})
 	t.Run("auto-approval persists classified changes and audit", func(t *testing.T) {
 		draft := newDraft(t, "active")
 		draft.Changes = append(draft.Changes, Change{ChangeType: "remove_column", AffectedElement: "legacy"})
