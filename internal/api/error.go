@@ -23,17 +23,23 @@ import (
 
 func writeHTTPError(w http.ResponseWriter, err error) {
 
+	var forbiddenError *apperrors.ForbiddenError
 	var notFoundError *apperrors.NotFoundError
+	var validationError *apperrors.ValidationError
 	var conflictError *apperrors.ConflictError
 	var badRequestError *apperrors.BadRequestError
 
 	w.Header().Set("Content-Type", "application/json")
 	var status int
 	switch {
+	case errors.As(err, &forbiddenError):
+		status = http.StatusForbidden
 	case errors.As(err, &notFoundError):
 		status = http.StatusNotFound
 	case errors.As(err, &badRequestError):
 		status = http.StatusBadRequest
+	case errors.As(err, &validationError):
+		status = http.StatusUnprocessableEntity
 	case errors.As(err, &conflictError):
 		status = http.StatusConflict
 	default:

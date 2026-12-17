@@ -95,3 +95,79 @@ func deprecateContract(c *contract.ContractApi) http.HandlerFunc {
 		writeJSONResponse(w, http.StatusOK, Response{Status: "ok"})
 	}
 }
+
+func registerConsumer(c *contract.ConsumerApi) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		contractID, ok := pathID(w, r, "id")
+		if !ok {
+			return
+		}
+		var params contract.Create
+		if err := json.NewDecoder(r.Body).Decode(&params); err != nil || !params.TeamId.Valid {
+			writeJSONResponse(w, http.StatusBadRequest, Response{Status: "error", Message: "expected a JSON object with a valid team_id"})
+			return
+		}
+		params.ContractId = contractID
+		if err := c.Register(r.Context(), &params); err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+		writeJSONResponse(w, http.StatusCreated, Response{Status: "ok"})
+	}
+}
+
+func listConsumers(c *contract.ConsumerApi) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		contractID, ok := pathID(w, r, "id")
+		if !ok {
+			return
+		}
+		consumers, err := c.ListConsumer(r.Context(), contractID)
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, Response{Status: "ok", Body: consumers})
+	}
+}
+
+func getConsumer(c *contract.ConsumerApi) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		contractID, ok := pathID(w, r, "id")
+		if !ok {
+			return
+		}
+		consumerID, ok := pathID(w, r, "consumerId")
+		if !ok {
+			return
+		}
+		consumer, err := c.GetConsumer(r.Context(), consumerID)
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+		if consumer.ContractID != contractID {
+			writeJSONResponse(w, http.StatusNotFound, Response{Status: "error", Message: "consumer registration not found"})
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, Response{Status: "ok", Body: consumer})
+	}
+}
+
+func deregisterConsumer(c *contract.ConsumerApi) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		contractID, ok := pathID(w, r, "id")
+		if !ok {
+			return
+		}
+		teamID, ok := pathID(w, r, "teamId")
+		if !ok {
+			return
+		}
+		if err := c.DeregisterTeam(r.Context(), contractID, teamID); err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
