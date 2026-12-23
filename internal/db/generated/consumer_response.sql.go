@@ -259,6 +259,62 @@ func (q *Queries) ListProposalResponsesWithTeam(ctx context.Context, arg ListPro
 	return items, nil
 }
 
+const submitConsumerResponse = `-- name: SubmitConsumerResponse :execrows
+INSERT INTO consumer_responses (
+    proposal_id, consumer_team_id, response_type, rejection_reason,
+    migration_days_requested, migration_notes, responded_at
+)
+SELECT p.id, t.id, $1::text, $2::text,
+       $3::int, $4::text, clock_timestamp()
+FROM proposals p
+JOIN contracts c ON c.id = p.contract_id
+JOIN consumer_registrations cr ON cr.contract_id = c.id AND cr.status = 'approved'
+JOIN teams t ON t.id = cr.consumer_team_id AND t.org_id = c.org_id
+JOIN team_members m ON m.team_id = t.id AND m.deleted_at IS NULL
+JOIN users u ON u.id = m.user_id AND u.org_id = c.org_id AND u.is_active
+WHERE p.id = $5 AND c.org_id = $6
+  AND t.id = $7 AND u.id = $8
+  AND p.status = 'open' AND p.deadline > NOW()
+FOR SHARE OF p, cr, m, u
+ON CONFLICT (proposal_id, consumer_team_id) DO UPDATE SET
+    response_type = EXCLUDED.response_type,
+    rejection_reason = EXCLUDED.rejection_reason,
+    migration_days_requested = EXCLUDED.migration_days_requested,
+    migration_notes = EXCLUDED.migration_notes,
+    submitted_via_link = false,
+    response_token_hash = NULL,
+    token_expires_at = NULL,
+    responded_at = clock_timestamp()
+`
+
+type SubmitConsumerResponseParams struct {
+	ResponseType           string
+	RejectionReason        pgtype.Text
+	MigrationDaysRequested pgtype.Int4
+	MigrationNotes         pgtype.Text
+	ProposalID             pgtype.UUID
+	OrgID                  pgtype.UUID
+	TeamID                 pgtype.UUID
+	UserID                 pgtype.UUID
+}
+
+func (q *Queries) SubmitConsumerResponse(ctx context.Context, arg SubmitConsumerResponseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, submitConsumerResponse,
+		arg.ResponseType,
+		arg.RejectionReason,
+		arg.MigrationDaysRequested,
+		arg.MigrationNotes,
+		arg.ProposalID,
+		arg.OrgID,
+		arg.TeamID,
+		arg.UserID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateConsumerResponse = `-- name: UpdateConsumerResponse :one
 UPDATE consumer_responses
 SET

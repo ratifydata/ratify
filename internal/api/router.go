@@ -50,6 +50,7 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 	members := access.NewMember(queries)
 
 	proposals := proposal.New(pool)
+	responses := proposal.NewResponse(pool, queries)
 	contractApi := contract.New(pool, cfg.EncryptionKey)
 	consumers := contract.NewConsumer(pool)
 
@@ -72,6 +73,7 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 		r.Post("/proposals", draftProposal(proposals))
 		r.Get("/proposals", listProposals(proposals))
 		r.Get("/proposals/{id}", getProposal(proposals))
+		r.Post("/proposals/{id}/responses", submitProposalResponse(&responses))
 		r.Post("/contracts/{id}/activate", activateContract(contractApi))
 		r.Patch("/contracts/{id}/deprecate", deprecateContract(contractApi))
 		r.Get("/contracts/{id}", getContract(contractApi))

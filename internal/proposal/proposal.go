@@ -144,8 +144,8 @@ func (p *Proposal) DraftProposal(ctx context.Context, draft *DraftProposal) (*Cr
 	// Use a separate instance so concurrent calls never share transaction state.
 	transactional := &Proposal{db: p.db.WithTx(tx)}
 
-	//Validate Contract is active .
-	contract, err := transactional.db.GetContract(ctx, sqlc.GetContractParams{
+	// Serialize drafts for a contract before checking for an open proposal.
+	contract, err := transactional.db.GetContractForUpdate(ctx, sqlc.GetContractForUpdateParams{
 		OrgID: orgID,
 		ID:    draft.ContractID,
 	})
@@ -165,7 +165,7 @@ func (p *Proposal) DraftProposal(ctx context.Context, draft *DraftProposal) (*Cr
 	if err != nil {
 		return nil, err
 	}
-	if count == 1 {
+	if count > 0 {
 		return nil, &apperrors.ConflictError{Err: errors.New("open proposal exists with the specified contract")}
 	}
 
@@ -255,6 +255,7 @@ func (p *Proposal) DraftProposal(ctx context.Context, draft *DraftProposal) (*Cr
 
 	err = audit.AddEventWithQueries(ctx, transactional.db, audit.Event{
 		OrgID:      orgID,
+		UserID:     userID,
 		ActorType:  audit.USER,
 		EventType:  "proposal.raised",
 		EntityType: "proposal",

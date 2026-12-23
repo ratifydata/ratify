@@ -192,4 +192,55 @@ func TestProposalReadRoutes(t *testing.T) {
 	get("?contractId=invalid", http.StatusBadRequest)
 	get("/invalid", http.StatusBadRequest)
 	get("/"+uuid.NewString(), http.StatusNotFound)
+
+	t.Run("submit and revise team response", func(t *testing.T) {
+		consumer, err := q.CreateTeam(ctx, sqlc.CreateTeamParams{OrgID: org.ID, Name: "Analytics"})
+		require.NoError(t, err)
+		_, err = q.CreateConsumerRegistration(ctx, sqlc.CreateConsumerRegistrationParams{
+			ContractID: contract.ID, ConsumerTeamID: consumer.ID, Status: "approved",
+		})
+		require.NoError(t, err)
+		post := func(fields string, want int) {
+			t.Helper()
+			body := `{"team_id":"` + consumer.ID.String() + `",` + fields + `}`
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/proposals/"+created.ID.String()+"/responses", bytes.NewBufferString(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, want, rec.Code, rec.Body.String())
+		}
+		read := func() sqlc.ConsumerResponse {
+			t.Helper()
+			row, err := q.GetConsumerResponseByProposalAndTeam(ctx, sqlc.GetConsumerResponseByProposalAndTeamParams{
+				ProposalID: created.ID, ConsumerTeamID: consumer.ID,
+			})
+			require.NoError(t, err)
+			return row
+		}
+		post(`"response_type":"accepted"`, http.StatusForbidden)
+		_, err = q.CreateTeamMember(ctx, sqlc.CreateTeamMemberParams{TeamID: consumer.ID, UserID: user.ID, Role: "member"})
+		require.NoError(t, err)
+		post(`"approved":true`, http.StatusBadRequest)
+		post(`"response_type":"unknown"`, http.StatusBadRequest)
+		post(`"response_type":"rejected","reason":"missing column"`, http.StatusOK)
+		rejected := read()
+		require.Equal(t, "rejected", rejected.ResponseType.String)
+		require.Equal(t, "missing column", rejected.RejectionReason.String)
+		post(`"response_type":"migration_requested","migration_days_requested":5,"migration_notes":"backfill"`, http.StatusOK)
+		migration := read()
+		require.Equal(t, "migration_requested", migration.ResponseType.String)
+		require.False(t, migration.RejectionReason.Valid)
+		require.Equal(t, int32(5), migration.MigrationDaysRequested.Int32)
+		require.Equal(t, "backfill", migration.MigrationNotes.String)
+		post(`"response_type":"accepted"`, http.StatusOK)
+		accepted := read()
+		require.Equal(t, rejected.ID, accepted.ID)
+		require.True(t, accepted.RespondedAt.Valid)
+		require.False(t, accepted.MigrationDaysRequested.Valid)
+		require.False(t, accepted.MigrationNotes.Valid)
+		_, err = q.RemoveTeamMember(ctx, sqlc.RemoveTeamMemberParams{TeamID: consumer.ID, UserID: user.ID})
+		require.NoError(t, err)
+		post(`"response_type":"rejected"`, http.StatusForbidden)
+		require.Equal(t, "accepted", read().ResponseType.String)
+	})
 }
