@@ -60,27 +60,72 @@ func (c *ConsumerApi) Register(ctx context.Context, request *Create) error {
 		return err
 	}
 
-	_, err = c.db.GetContract(ctx, sqlc.GetContractParams{ID: request.ContractId, OrgID: orgID})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return &apperrors.BadRequestError{Err: errors.New("contract not found")}
-	}
+	userID, err := util.ValidateUserId(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = c.db.GetTeam(ctx, sqlc.GetTeamParams{ID: request.TeamId, OrgID: orgID})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return &apperrors.BadRequestError{Err: errors.New("team not found")}
-	}
-	if err != nil {
-		return err
-	}
-	_, err = c.db.CreateConsumerRegistration(ctx, sqlc.CreateConsumerRegistrationParams{
-		ContractID:       request.ContractId,
-		ConsumerTeamID:   request.TeamId,
-		Status:           "pending",
-		UsageDescription: pgtype.Text{String: request.UsageDescription, Valid: request.UsageDescription != ""},
+	return pgx.BeginFunc(ctx, c.transactions, func(tx pgx.Tx) error {
+		q := c.db.WithTx(tx)
+		_, err := q.GetContract(ctx, sqlc.GetContractParams{ID: request.ContractId, OrgID: orgID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &apperrors.BadRequestError{Err: errors.New("contract not found")}
+		}
+		if err != nil {
+			return err
+		}
+		_, err = q.GetTeam(ctx, sqlc.GetTeamParams{ID: request.TeamId, OrgID: orgID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &apperrors.BadRequestError{Err: errors.New("team not found")}
+		}
+		if err != nil {
+			return err
+		}
+		producer, err := q.IsContractProducerMember(ctx, sqlc.IsContractProducerMemberParams{
+			ContractID: request.ContractId, OrgID: orgID, UserID: userID,
+		})
+		if err != nil {
+			return err
+		}
+		params := sqlc.CreateConsumerRegistrationParams{
+			ContractID: request.ContractId, ConsumerTeamID: request.TeamId,
+			Status:           "pending",
+			UsageDescription: pgtype.Text{String: request.UsageDescription, Valid: request.UsageDescription != ""},
+		}
+		if producer {
+			params.Status = "approved"
+			params.ApprovedBy = userID
+			params.ApprovedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+		} else {
+			member, err := q.IsActiveConsumerMember(ctx, sqlc.IsActiveConsumerMemberParams{
+				TeamID: request.TeamId, OrgID: orgID, UserID: userID,
+			})
+			if err != nil {
+				return err
+			}
+			if !member {
+				return &apperrors.ForbiddenError{Err: errors.New("producer or consumer team membership is required")}
+			}
+		}
+		registration, err := q.CreateConsumerRegistration(ctx, params)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &apperrors.ConflictError{Err: errors.New("consumer registration already exists")}
+		}
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(map[string]any{
+			"contract_id": registration.ContractID, "consumer_team_id": registration.ConsumerTeamID,
+			"status": registration.Status,
+		})
+		if err != nil {
+			return err
+		}
+		return audit.AddEventWithQueries(ctx, q, audit.Event{
+			OrgID: orgID, UserID: userID, ActorType: audit.USER,
+			EventType: "consumer.registered", EntityType: "consumer_registration",
+			EntityID: registration.ID, EventData: data,
+		})
 	})
-	return err
 }
 
 // ApproveConsumer records the producer team's decision on a pending registration.
@@ -132,7 +177,7 @@ func (c *ConsumerApi) ApproveConsumer(ctx context.Context, request *ApproveConsu
 			return err
 		}
 
-		err = audit.AddEvent(ctx, audit.Event{
+		return audit.AddEventWithQueries(ctx, q, audit.Event{
 			OrgID:      orgID,
 			UserID:     userID,
 			ActorType:  audit.USER,
@@ -141,11 +186,6 @@ func (c *ConsumerApi) ApproveConsumer(ctx context.Context, request *ApproveConsu
 			EntityID:   registration.ID,
 			EventData:  data,
 		})
-
-		if err != nil {
-			return err
-		}
-		return nil
 	})
 }
 
@@ -200,6 +240,27 @@ func (c *ConsumerApi) DeregisterTeam(ctx context.Context, contractID, teamID pgt
 	}
 	return pgx.BeginFunc(ctx, c.transactions, func(tx pgx.Tx) error {
 		q := c.db.WithTx(tx)
+		registration, err := q.GetConsumerForDeregistration(ctx, sqlc.GetConsumerForDeregistrationParams{
+			OrgID: orgID, ContractID: contractID, TeamID: teamID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &apperrors.NotFoundError{Err: errors.New("consumer registration not found")}
+		}
+		if err != nil {
+			return err
+		}
+		producer, err := q.IsContractProducerMember(ctx, sqlc.IsContractProducerMemberParams{
+			ContractID: contractID, OrgID: orgID, UserID: userID,
+		})
+		if err != nil {
+			return err
+		}
+		if !producer {
+			return &apperrors.ForbiddenError{Err: errors.New("producer team membership is required")}
+		}
+		if registration.Status == "deregistered" {
+			return &apperrors.ConflictError{Err: errors.New("consumer team already deregistered")}
+		}
 		rows, err := q.DeregisterContractConsumerTeam(ctx, sqlc.DeregisterContractConsumerTeamParams{
 			OrgID: orgID, ContractID: contractID, TeamID: teamID,
 		})
@@ -210,6 +271,12 @@ func (c *ConsumerApi) DeregisterTeam(ctx context.Context, contractID, teamID pgt
 			return &apperrors.NotFoundError{Err: errors.New("consumer registration not found")}
 		}
 
+		data, err := json.Marshal(map[string]pgtype.UUID{
+			"contract_id": contractID, "consumer_team_id": teamID, "registration_id": registration.ID,
+		})
+		if err != nil {
+			return err
+		}
 		return audit.AddEventWithQueries(ctx, q, audit.Event{
 			OrgID:      orgID,
 			UserID:     userID,
@@ -217,7 +284,7 @@ func (c *ConsumerApi) DeregisterTeam(ctx context.Context, contractID, teamID pgt
 			EventType:  "consumer.deregistered",
 			EntityType: "consumer_deregistration",
 			EntityID:   teamID,
-			EventData:  []byte("{}"),
+			EventData:  data,
 		})
 	})
 }

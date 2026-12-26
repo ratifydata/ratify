@@ -8,7 +8,15 @@ INSERT INTO consumer_registrations (
     approved_at
 ) VALUES (
     $1, $2, $3, $4, $5, $6
-) RETURNING *;
+)
+ON CONFLICT (contract_id, consumer_team_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    usage_description = EXCLUDED.usage_description,
+    registered_at = clock_timestamp(),
+    approved_by = EXCLUDED.approved_by,
+    approved_at = EXCLUDED.approved_at
+WHERE consumer_registrations.status = 'deregistered'
+RETURNING *;
 
 -- name: GetConsumerRegistration :one
 SELECT * FROM consumer_registrations
@@ -76,8 +84,25 @@ SELECT EXISTS (
     JOIN team_members m ON m.team_id = t.id
     JOIN users u ON u.id = m.user_id AND u.org_id = c.org_id
     WHERE c.id = sqlc.arg(contract_id) AND c.org_id = sqlc.arg(org_id)
-    AND m.user_id = sqlc.arg(user_id) AND m.deleted_at IS NULL
+    AND m.user_id = sqlc.arg(user_id) AND m.deleted_at IS NULL AND u.is_active
+    FOR SHARE OF m, u, c
 ) AS is_member;
+
+-- name: IsActiveConsumerMember :one
+SELECT EXISTS (
+    SELECT 1 FROM team_members m
+    JOIN users u ON u.id = m.user_id
+    WHERE m.team_id = sqlc.arg(team_id) AND m.user_id = sqlc.arg(user_id)
+      AND u.org_id = sqlc.arg(org_id) AND u.is_active AND m.deleted_at IS NULL
+    FOR SHARE OF m, u
+) AS is_member;
+
+-- name: GetConsumerForDeregistration :one
+SELECT r.* FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+WHERE c.org_id = sqlc.arg(org_id) AND r.contract_id = sqlc.arg(contract_id)
+  AND r.consumer_team_id = sqlc.arg(team_id)
+FOR UPDATE OF r;
 
 -- name: DeregisterContractConsumerTeam :execrows
 UPDATE consumer_registrations r SET status = 'deregistered'

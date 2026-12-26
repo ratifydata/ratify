@@ -55,7 +55,8 @@ func TestApproveConsumer(t *testing.T) {
 				EntityType: "consumer_registration", EntityID: pending.ID,
 			})
 			require.NoError(t, err)
-			require.Len(t, events, 1)
+			require.Len(t, events, 2)
+			require.Equal(t, "consumer.registered", events[1].EventType)
 			require.Equal(t, "consumer."+tc.status, events[0].EventType)
 			require.Equal(t, f.userID, events[0].ActorUserID)
 			require.Equal(t, f.orgID, events[0].OrgID)
@@ -66,12 +67,48 @@ func TestApproveConsumer(t *testing.T) {
 	}
 }
 
+func TestConcurrentConsumerRegistration(t *testing.T) {
+	f := newContractFixture(t)
+	api := NewConsumer(testDB.Internal.Pool)
+	contract, err := f.api.CreateContract(f.ctx, f.orgID, f.args)
+	require.NoError(t, err)
+	_, err = f.queries.CreateTeamMember(f.ctx, sqlc.CreateTeamMemberParams{TeamID: f.args.TeamId, UserID: f.userID, Role: "member"})
+	require.NoError(t, err)
+	request := Create{ContractId: contract.ID, TeamId: f.args.TeamId}
+	registerTwice := func() {
+		t.Helper()
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- api.Register(f.ctx, &request) }()
+		}
+		first, second := <-results, <-results
+		if first != nil {
+			first, second = second, first
+		}
+		require.NoError(t, first)
+		require.ErrorAs(t, second, new(*apperrors.ConflictError))
+	}
+	registerTwice()
+	list, err := api.ListConsumer(f.ctx, contract.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.NoError(t, api.DeregisterTeam(f.ctx, contract.ID, request.TeamId))
+	request.UsageDescription = "New use"
+	registerTwice()
+	updated, err := api.GetConsumer(f.ctx, list[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, request.UsageDescription, updated.UsageDescription.String)
+	require.True(t, updated.RegisteredAt.Time.After(list[0].RegisteredAt.Time))
+}
+
 func TestListConsumerIncludesTeamName(t *testing.T) {
 	f := newContractFixture(t)
 	api := NewConsumer(testDB.Internal.Pool)
 	contract, err := f.api.CreateContract(f.ctx, f.orgID, f.args)
 	require.NoError(t, err)
 	team, err := f.queries.CreateTeam(f.ctx, sqlc.CreateTeamParams{OrgID: f.orgID, Name: "Analytics"})
+	require.NoError(t, err)
+	_, err = f.queries.CreateTeamMember(f.ctx, sqlc.CreateTeamMemberParams{TeamID: team.ID, UserID: f.userID, Role: "member"})
 	require.NoError(t, err)
 	require.NoError(t, api.Register(f.ctx, &Create{ContractId: contract.ID, TeamId: team.ID}))
 	list, err := api.ListConsumer(f.ctx, contract.ID)
@@ -120,6 +157,9 @@ func TestConsumerOrganizationScopeAndDeregisterTeam(t *testing.T) {
 	require.ErrorAs(t, api.Register(f.ctx, &request), new(*apperrors.BadRequestError))
 	require.ErrorAs(t, api.Register(other.ctx, &request), new(*apperrors.BadRequestError))
 	request.TeamId = f.args.TeamId
+	require.ErrorAs(t, api.Register(f.ctx, &request), new(*apperrors.ForbiddenError))
+	_, err = f.queries.CreateTeamMember(f.ctx, sqlc.CreateTeamMemberParams{TeamID: f.args.TeamId, UserID: f.userID, Role: "member"})
+	require.NoError(t, err)
 	require.NoError(t, api.Register(f.ctx, &request))
 	list, err := api.ListConsumer(f.ctx, model.ID)
 	require.NoError(t, err)
@@ -134,7 +174,9 @@ func TestConsumerOrganizationScopeAndDeregisterTeam(t *testing.T) {
 	require.ErrorAs(t, api.DeregisterTeam(other.ctx, model.ID, request.TeamId), new(*apperrors.NotFoundError))
 	got, err := api.GetConsumer(f.ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, "pending", got.Status)
+	require.Equal(t, "approved", got.Status)
+	require.Equal(t, f.userID, got.ApprovedBy)
+	require.True(t, got.ApprovedAt.Valid)
 	// The same team can consume multiple contracts, and a contract can have multiple consumers.
 	secondContract, err := f.api.CreateContract(f.ctx, f.orgID, f.args)
 	require.NoError(t, err)
@@ -154,7 +196,7 @@ func TestConsumerOrganizationScopeAndDeregisterTeam(t *testing.T) {
 			ContractID: neighbor.ContractId, ConsumerTeamID: neighbor.TeamId,
 		})
 		require.NoError(t, err)
-		require.Equal(t, "pending", registration.Status)
+		require.Equal(t, "approved", registration.Status)
 	}
 	got, err = api.GetConsumer(f.ctx, id)
 	require.NoError(t, err)

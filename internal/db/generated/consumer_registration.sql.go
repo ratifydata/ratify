@@ -21,7 +21,15 @@ INSERT INTO consumer_registrations (
     approved_at
 ) VALUES (
     $1, $2, $3, $4, $5, $6
-) RETURNING id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at
+)
+ON CONFLICT (contract_id, consumer_team_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    usage_description = EXCLUDED.usage_description,
+    registered_at = clock_timestamp(),
+    approved_by = EXCLUDED.approved_by,
+    approved_at = EXCLUDED.approved_at
+WHERE consumer_registrations.status = 'deregistered'
+RETURNING id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at
 `
 
 type CreateConsumerRegistrationParams struct {
@@ -103,6 +111,36 @@ type GetConsumerForDecisionParams struct {
 
 func (q *Queries) GetConsumerForDecision(ctx context.Context, arg GetConsumerForDecisionParams) (ConsumerRegistration, error) {
 	row := q.db.QueryRow(ctx, getConsumerForDecision, arg.ID, arg.OrgID)
+	var i ConsumerRegistration
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.ConsumerTeamID,
+		&i.ApprovedBy,
+		&i.Status,
+		&i.UsageDescription,
+		&i.RegisteredAt,
+		&i.ApprovedAt,
+	)
+	return i, err
+}
+
+const getConsumerForDeregistration = `-- name: GetConsumerForDeregistration :one
+SELECT r.id, r.contract_id, r.consumer_team_id, r.approved_by, r.status, r.usage_description, r.registered_at, r.approved_at FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+WHERE c.org_id = $1 AND r.contract_id = $2
+  AND r.consumer_team_id = $3
+FOR UPDATE OF r
+`
+
+type GetConsumerForDeregistrationParams struct {
+	OrgID      pgtype.UUID
+	ContractID pgtype.UUID
+	TeamID     pgtype.UUID
+}
+
+func (q *Queries) GetConsumerForDeregistration(ctx context.Context, arg GetConsumerForDeregistrationParams) (ConsumerRegistration, error) {
+	row := q.db.QueryRow(ctx, getConsumerForDeregistration, arg.OrgID, arg.ContractID, arg.TeamID)
 	var i ConsumerRegistration
 	err := row.Scan(
 		&i.ID,
@@ -212,6 +250,29 @@ func (q *Queries) GetConsumerRegistrationByContractAndTeam(ctx context.Context, 
 	return i, err
 }
 
+const isActiveConsumerMember = `-- name: IsActiveConsumerMember :one
+SELECT EXISTS (
+    SELECT 1 FROM team_members m
+    JOIN users u ON u.id = m.user_id
+    WHERE m.team_id = $1 AND m.user_id = $2
+      AND u.org_id = $3 AND u.is_active AND m.deleted_at IS NULL
+    FOR SHARE OF m, u
+) AS is_member
+`
+
+type IsActiveConsumerMemberParams struct {
+	TeamID pgtype.UUID
+	UserID pgtype.UUID
+	OrgID  pgtype.UUID
+}
+
+func (q *Queries) IsActiveConsumerMember(ctx context.Context, arg IsActiveConsumerMemberParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isActiveConsumerMember, arg.TeamID, arg.UserID, arg.OrgID)
+	var is_member bool
+	err := row.Scan(&is_member)
+	return is_member, err
+}
+
 const isContractProducerMember = `-- name: IsContractProducerMember :one
 SELECT EXISTS (
     SELECT 1 FROM contracts c
@@ -219,7 +280,8 @@ SELECT EXISTS (
     JOIN team_members m ON m.team_id = t.id
     JOIN users u ON u.id = m.user_id AND u.org_id = c.org_id
     WHERE c.id = $1 AND c.org_id = $2
-    AND m.user_id = $3 AND m.deleted_at IS NULL
+    AND m.user_id = $3 AND m.deleted_at IS NULL AND u.is_active
+    FOR SHARE OF m, u, c
 ) AS is_member
 `
 

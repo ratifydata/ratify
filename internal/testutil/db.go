@@ -53,7 +53,6 @@ func InitializePostgresContainer() (*TestContainer, error) {
 	internalPostgresContainer, err := initPostgresContainer(ctx, "ratify-test-database")
 	if err != nil {
 		slog.Error("error creating postgres container")
-		TerminateContainer(internalPostgresContainer)
 		return nil, err
 	}
 
@@ -94,20 +93,23 @@ func InitializePostgresContainer() (*TestContainer, error) {
 	clientExtContainer, err := initPostgresContainer(ctx, "org-test-database")
 	if err != nil {
 		slog.Error("error initializing postgres container")
-		TerminateContainer(clientExtContainer)
+		pool.Close()
+		TerminateContainer(internalPostgresContainer, clientExtContainer)
 		return nil, err
 	}
 	connStr, err = clientExtContainer.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
 		slog.Error("error getting postgres connection string")
-		TerminateContainer(clientExtContainer)
+		pool.Close()
+		TerminateContainer(internalPostgresContainer, clientExtContainer)
 		return nil, err
 	}
 	// Open database connection
 	testDb, err := sql.Open("postgres", connStr)
 	if err != nil {
 		slog.Error("error initializing external postgres test database")
-		TerminateContainer(clientExtContainer)
+		pool.Close()
+		TerminateContainer(internalPostgresContainer, clientExtContainer)
 		return nil, err
 	}
 	//Create at least 2 tables
@@ -121,8 +123,10 @@ func InitializePostgresContainer() (*TestContainer, error) {
 
 	_, err = testDb.ExecContext(ctx, query)
 	if err != nil {
+		testDb.Close()
 		slog.Error("error creating test table")
-		TerminateContainer(clientExtContainer)
+		pool.Close()
+		TerminateContainer(internalPostgresContainer, clientExtContainer)
 		return nil, err
 	}
 
@@ -158,14 +162,13 @@ func initPostgresContainer(ctx context.Context, dbName string) (*postgres.Postgr
 }
 
 // TerminateContainer function to halt the container once called
-func TerminateContainer(container ...*postgres.PostgresContainer) {
-	defer func() {
-		for _, container := range container {
-			if err := container.Terminate(context.Background()); err != nil {
-				slog.Error("error terminating postgres container")
-			}
+func TerminateContainer(containers ...*postgres.PostgresContainer) {
+	for _, container := range containers {
+		if container == nil {
+			continue
 		}
-
-	}()
-
+		if err := container.Terminate(context.Background()); err != nil {
+			slog.Error("error terminating postgres container", "error", err)
+		}
+	}
 }
