@@ -34,7 +34,7 @@ func TestApproveConsumer(t *testing.T) {
 				ContractID: contract.ID, ConsumerTeamID: consumer.ID,
 			})
 			require.NoError(t, err)
-			request := &ApproveConsumer{ConsumerId: pending.ID, Approved: tc.approved, Reason: tc.reason}
+			request := &ApproveConsumer{ContractID: contract.ID, ConsumerId: pending.ID, Approved: tc.approved, Reason: tc.reason}
 			require.ErrorAs(t, c.ApproveConsumer(f.ctx, request), new(*apperrors.ForbiddenError))
 			_, err = f.queries.CreateTeamMember(f.ctx, sqlc.CreateTeamMemberParams{TeamID: f.args.TeamId, UserID: f.userID, Role: "member"})
 			require.NoError(t, err)

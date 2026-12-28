@@ -100,17 +100,18 @@ func (q *Queries) GetConsumerCountByContractID(ctx context.Context, contractID p
 const getConsumerForDecision = `-- name: GetConsumerForDecision :one
 SELECT r.id, r.contract_id, r.consumer_team_id, r.approved_by, r.status, r.usage_description, r.registered_at, r.approved_at FROM consumer_registrations r
 JOIN contracts c ON c.id = r.contract_id
-WHERE r.id = $1 AND c.org_id = $2
-FOR UPDATE
+WHERE r.id = $1 AND c.org_id = $2 AND r.contract_id = $3
+FOR UPDATE OF r
 `
 
 type GetConsumerForDecisionParams struct {
-	ID    pgtype.UUID
-	OrgID pgtype.UUID
+	ID         pgtype.UUID
+	OrgID      pgtype.UUID
+	ContractID pgtype.UUID
 }
 
 func (q *Queries) GetConsumerForDecision(ctx context.Context, arg GetConsumerForDecisionParams) (ConsumerRegistration, error) {
-	row := q.db.QueryRow(ctx, getConsumerForDecision, arg.ID, arg.OrgID)
+	row := q.db.QueryRow(ctx, getConsumerForDecision, arg.ID, arg.OrgID, arg.ContractID)
 	var i ConsumerRegistration
 	err := row.Scan(
 		&i.ID,

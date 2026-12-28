@@ -74,8 +74,8 @@ WHERE r.id = $1 AND c.org_id = $2;
 -- name: GetConsumerForDecision :one
 SELECT r.* FROM consumer_registrations r
 JOIN contracts c ON c.id = r.contract_id
-WHERE r.id = $1 AND c.org_id = $2
-FOR UPDATE;
+WHERE r.id = $1 AND c.org_id = $2 AND r.contract_id = $3
+FOR UPDATE OF r;
 
 -- name: IsContractProducerMember :one
 SELECT EXISTS (

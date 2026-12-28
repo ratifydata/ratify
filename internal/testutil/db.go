@@ -123,7 +123,10 @@ func InitializePostgresContainer() (*TestContainer, error) {
 
 	_, err = testDb.ExecContext(ctx, query)
 	if err != nil {
-		testDb.Close()
+		err := testDb.Close()
+		if err != nil {
+			return nil, err
+		}
 		slog.Error("error creating test table")
 		pool.Close()
 		TerminateContainer(internalPostgresContainer, clientExtContainer)

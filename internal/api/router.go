@@ -80,7 +80,8 @@ func NewRouter(pool *db.Pool, cfg *config.Config) *chi.Mux {
 		r.Get("/contracts", listContracts(contractApi))
 		r.Post("/contracts/{id}/consumers", registerConsumer(consumers))
 		r.Get("/contracts/{id}/consumers", listConsumers(consumers))
-		r.Get("/contracts/{id}/consumers/{consumerId}", getConsumer(consumers))
+		r.Get("/contracts/{id}/consumers/{consumer_id}", getConsumer(consumers))
+		r.Post("/contracts/{id}/consumers/{consumer_id}/approve", approveConsumer(consumers))
 		r.Delete("/contracts/{id}/consumers/{teamId}", deregisterConsumer(consumers))
 	}
 	r.Route("/api/cli/v1", func(r chi.Router) {

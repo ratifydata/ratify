@@ -137,7 +137,7 @@ func getConsumer(c *contract.ConsumerApi) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		consumerID, ok := pathID(w, r, "consumerId")
+		consumerID, ok := pathID(w, r, "consumer_id")
 		if !ok {
 			return
 		}
@@ -151,6 +151,36 @@ func getConsumer(c *contract.ConsumerApi) http.HandlerFunc {
 			return
 		}
 		writeJSONResponse(w, http.StatusOK, Response{Status: "ok", Body: consumer})
+	}
+}
+
+func approveConsumer(c *contract.ConsumerApi) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		contractID, ok := pathID(w, r, "id")
+		if !ok {
+			return
+		}
+		consumerID, ok := pathID(w, r, "consumer_id")
+		if !ok {
+			return
+		}
+		var body struct {
+			Approved *bool  `json:"approved"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Approved == nil {
+			writeJSONResponse(w, http.StatusBadRequest, Response{Status: "error", Message: "approved must be a boolean"})
+			return
+		}
+		err := c.ApproveConsumer(r.Context(), &contract.ApproveConsumer{
+			ContractID: contractID, ConsumerId: consumerID,
+			Approved: *body.Approved, Reason: body.Reason,
+		})
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

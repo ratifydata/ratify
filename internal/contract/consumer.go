@@ -26,6 +26,7 @@ type Create struct {
 }
 
 type ApproveConsumer struct {
+	ContractID pgtype.UUID `json:"contract_id"`
 	ConsumerId pgtype.UUID `json:"consumer_id"`
 	Approved   bool        `json:"approved"`
 	Reason     string      `json:"reason"`
@@ -140,7 +141,9 @@ func (c *ConsumerApi) ApproveConsumer(ctx context.Context, request *ApproveConsu
 	}
 	return pgx.BeginFunc(ctx, c.transactions, func(tx pgx.Tx) error {
 		q := c.db.WithTx(tx)
-		registration, err := q.GetConsumerForDecision(ctx, sqlc.GetConsumerForDecisionParams{ID: request.ConsumerId, OrgID: orgID})
+		registration, err := q.GetConsumerForDecision(ctx, sqlc.GetConsumerForDecisionParams{
+			ID: request.ConsumerId, ContractID: request.ContractID, OrgID: orgID,
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return &apperrors.NotFoundError{Err: errors.New("consumer registration not found")}
 		}
@@ -195,6 +198,10 @@ func (c *ConsumerApi) ListConsumer(ctx context.Context, contractID pgtype.UUID) 
 		return nil, err
 	}
 	list, err := c.db.ListContractConsumersInOrg(ctx, sqlc.ListContractConsumersInOrgParams{ContractID: contractID, OrgID: orgID})
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, &apperrors.NotFoundError{Err: errors.New("consumer not found")}
+	}
 	if err != nil {
 		return nil, err
 	}
