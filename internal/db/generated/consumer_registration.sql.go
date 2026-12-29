@@ -21,7 +21,15 @@ INSERT INTO consumer_registrations (
     approved_at
 ) VALUES (
     $1, $2, $3, $4, $5, $6
-) RETURNING id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at
+)
+ON CONFLICT (contract_id, consumer_team_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    usage_description = EXCLUDED.usage_description,
+    registered_at = clock_timestamp(),
+    approved_by = EXCLUDED.approved_by,
+    approved_at = EXCLUDED.approved_at
+WHERE consumer_registrations.status = 'deregistered'
+RETURNING id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at
 `
 
 type CreateConsumerRegistrationParams struct {
@@ -56,14 +64,143 @@ func (q *Queries) CreateConsumerRegistration(ctx context.Context, arg CreateCons
 	return i, err
 }
 
-const deleteConsumerRegistration = `-- name: DeleteConsumerRegistration :exec
-DELETE FROM consumer_registrations
-WHERE id = $1
+const deregisterContractConsumerTeam = `-- name: DeregisterContractConsumerTeam :execrows
+UPDATE consumer_registrations r SET status = 'deregistered'
+FROM contracts c
+WHERE r.contract_id = c.id AND c.org_id = $1
+  AND r.contract_id = $2 AND r.consumer_team_id = $3
 `
 
-func (q *Queries) DeleteConsumerRegistration(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, deleteConsumerRegistration, id)
-	return err
+type DeregisterContractConsumerTeamParams struct {
+	OrgID      pgtype.UUID
+	ContractID pgtype.UUID
+	TeamID     pgtype.UUID
+}
+
+func (q *Queries) DeregisterContractConsumerTeam(ctx context.Context, arg DeregisterContractConsumerTeamParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deregisterContractConsumerTeam, arg.OrgID, arg.ContractID, arg.TeamID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getConsumerCountByContractID = `-- name: GetConsumerCountByContractID :one
+SELECT COUNT(*) FROM consumer_registrations WHERE contract_id = $1
+AND status = 'approved'
+`
+
+func (q *Queries) GetConsumerCountByContractID(ctx context.Context, contractID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getConsumerCountByContractID, contractID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const getConsumerForDecision = `-- name: GetConsumerForDecision :one
+SELECT r.id, r.contract_id, r.consumer_team_id, r.approved_by, r.status, r.usage_description, r.registered_at, r.approved_at FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+WHERE r.id = $1 AND c.org_id = $2 AND r.contract_id = $3
+FOR UPDATE OF r
+`
+
+type GetConsumerForDecisionParams struct {
+	ID         pgtype.UUID
+	OrgID      pgtype.UUID
+	ContractID pgtype.UUID
+}
+
+func (q *Queries) GetConsumerForDecision(ctx context.Context, arg GetConsumerForDecisionParams) (ConsumerRegistration, error) {
+	row := q.db.QueryRow(ctx, getConsumerForDecision, arg.ID, arg.OrgID, arg.ContractID)
+	var i ConsumerRegistration
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.ConsumerTeamID,
+		&i.ApprovedBy,
+		&i.Status,
+		&i.UsageDescription,
+		&i.RegisteredAt,
+		&i.ApprovedAt,
+	)
+	return i, err
+}
+
+const getConsumerForDeregistration = `-- name: GetConsumerForDeregistration :one
+SELECT r.id, r.contract_id, r.consumer_team_id, r.approved_by, r.status, r.usage_description, r.registered_at, r.approved_at FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+WHERE c.org_id = $1 AND r.contract_id = $2
+  AND r.consumer_team_id = $3
+FOR UPDATE OF r
+`
+
+type GetConsumerForDeregistrationParams struct {
+	OrgID      pgtype.UUID
+	ContractID pgtype.UUID
+	TeamID     pgtype.UUID
+}
+
+func (q *Queries) GetConsumerForDeregistration(ctx context.Context, arg GetConsumerForDeregistrationParams) (ConsumerRegistration, error) {
+	row := q.db.QueryRow(ctx, getConsumerForDeregistration, arg.OrgID, arg.ContractID, arg.TeamID)
+	var i ConsumerRegistration
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.ConsumerTeamID,
+		&i.ApprovedBy,
+		&i.Status,
+		&i.UsageDescription,
+		&i.RegisteredAt,
+		&i.ApprovedAt,
+	)
+	return i, err
+}
+
+const getConsumerInOrg = `-- name: GetConsumerInOrg :one
+SELECT r.id, r.contract_id, r.consumer_team_id, t.name AS team_display_name,
+       r.status, r.usage_description, r.registered_at, r.approved_at,
+       u.id AS approved_by, u.display_name AS approved_by_name
+FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+JOIN teams t ON t.id = r.consumer_team_id AND t.org_id = c.org_id
+LEFT JOIN users u ON u.id = r.approved_by AND u.org_id = c.org_id
+WHERE r.id = $1 AND c.org_id = $2
+`
+
+type GetConsumerInOrgParams struct {
+	ID    pgtype.UUID
+	OrgID pgtype.UUID
+}
+
+type GetConsumerInOrgRow struct {
+	ID               pgtype.UUID
+	ContractID       pgtype.UUID
+	ConsumerTeamID   pgtype.UUID
+	TeamDisplayName  string
+	Status           string
+	UsageDescription pgtype.Text
+	RegisteredAt     pgtype.Timestamptz
+	ApprovedAt       pgtype.Timestamptz
+	ApprovedBy       pgtype.UUID
+	ApprovedByName   pgtype.Text
+}
+
+func (q *Queries) GetConsumerInOrg(ctx context.Context, arg GetConsumerInOrgParams) (GetConsumerInOrgRow, error) {
+	row := q.db.QueryRow(ctx, getConsumerInOrg, arg.ID, arg.OrgID)
+	var i GetConsumerInOrgRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.ConsumerTeamID,
+		&i.TeamDisplayName,
+		&i.Status,
+		&i.UsageDescription,
+		&i.RegisteredAt,
+		&i.ApprovedAt,
+		&i.ApprovedBy,
+		&i.ApprovedByName,
+	)
+	return i, err
 }
 
 const getConsumerRegistration = `-- name: GetConsumerRegistration :one
@@ -114,30 +251,86 @@ func (q *Queries) GetConsumerRegistrationByContractAndTeam(ctx context.Context, 
 	return i, err
 }
 
+const isActiveConsumerMember = `-- name: IsActiveConsumerMember :one
+SELECT EXISTS (
+    SELECT 1 FROM team_members m
+    JOIN users u ON u.id = m.user_id
+    WHERE m.team_id = $1 AND m.user_id = $2
+      AND u.org_id = $3 AND u.is_active AND m.deleted_at IS NULL
+    FOR SHARE OF m, u
+) AS is_member
+`
+
+type IsActiveConsumerMemberParams struct {
+	TeamID pgtype.UUID
+	UserID pgtype.UUID
+	OrgID  pgtype.UUID
+}
+
+func (q *Queries) IsActiveConsumerMember(ctx context.Context, arg IsActiveConsumerMemberParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isActiveConsumerMember, arg.TeamID, arg.UserID, arg.OrgID)
+	var is_member bool
+	err := row.Scan(&is_member)
+	return is_member, err
+}
+
+const isContractProducerMember = `-- name: IsContractProducerMember :one
+SELECT EXISTS (
+    SELECT 1 FROM contracts c
+    JOIN teams t ON t.id = c.producer_team_id AND t.org_id = c.org_id
+    JOIN team_members m ON m.team_id = t.id
+    JOIN users u ON u.id = m.user_id AND u.org_id = c.org_id
+    WHERE c.id = $1 AND c.org_id = $2
+    AND m.user_id = $3 AND m.deleted_at IS NULL AND u.is_active
+    FOR SHARE OF m, u, c
+) AS is_member
+`
+
+type IsContractProducerMemberParams struct {
+	ContractID pgtype.UUID
+	OrgID      pgtype.UUID
+	UserID     pgtype.UUID
+}
+
+func (q *Queries) IsContractProducerMember(ctx context.Context, arg IsContractProducerMemberParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isContractProducerMember, arg.ContractID, arg.OrgID, arg.UserID)
+	var is_member bool
+	err := row.Scan(&is_member)
+	return is_member, err
+}
+
 const listConsumerRegistrationsByContract = `-- name: ListConsumerRegistrationsByContract :many
-SELECT id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at FROM consumer_registrations
+SELECT r.id, r.contract_id, r.consumer_team_id, r.approved_by, r.status, r.usage_description, r.registered_at, r.approved_at, t.name FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+JOIN teams t ON t.id = r.consumer_team_id
 WHERE contract_id = $1
 ORDER BY registered_at DESC
 `
 
-func (q *Queries) ListConsumerRegistrationsByContract(ctx context.Context, contractID pgtype.UUID) ([]ConsumerRegistration, error) {
+type ListConsumerRegistrationsByContractRow struct {
+	ConsumerRegistration ConsumerRegistration
+	Name                 string
+}
+
+func (q *Queries) ListConsumerRegistrationsByContract(ctx context.Context, contractID pgtype.UUID) ([]ListConsumerRegistrationsByContractRow, error) {
 	rows, err := q.db.Query(ctx, listConsumerRegistrationsByContract, contractID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ConsumerRegistration
+	var items []ListConsumerRegistrationsByContractRow
 	for rows.Next() {
-		var i ConsumerRegistration
+		var i ListConsumerRegistrationsByContractRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.ContractID,
-			&i.ConsumerTeamID,
-			&i.ApprovedBy,
-			&i.Status,
-			&i.UsageDescription,
-			&i.RegisteredAt,
-			&i.ApprovedAt,
+			&i.ConsumerRegistration.ID,
+			&i.ConsumerRegistration.ContractID,
+			&i.ConsumerRegistration.ConsumerTeamID,
+			&i.ConsumerRegistration.ApprovedBy,
+			&i.ConsumerRegistration.Status,
+			&i.ConsumerRegistration.UsageDescription,
+			&i.ConsumerRegistration.RegisteredAt,
+			&i.ConsumerRegistration.ApprovedAt,
+			&i.Name,
 		); err != nil {
 			return nil, err
 		}
@@ -149,30 +342,48 @@ func (q *Queries) ListConsumerRegistrationsByContract(ctx context.Context, contr
 	return items, nil
 }
 
-const listConsumerRegistrationsByTeam = `-- name: ListConsumerRegistrationsByTeam :many
-SELECT id, contract_id, consumer_team_id, approved_by, status, usage_description, registered_at, approved_at FROM consumer_registrations
-WHERE consumer_team_id = $1
-ORDER BY registered_at DESC
+const listContractConsumersInOrg = `-- name: ListContractConsumersInOrg :many
+SELECT r.id, r.contract_id, r.consumer_team_id, t.name AS team_display_name,
+       r.status, r.usage_description, r.registered_at
+FROM consumer_registrations r
+JOIN contracts c ON c.id = r.contract_id
+JOIN teams t ON t.id = r.consumer_team_id AND t.org_id = c.org_id
+WHERE r.contract_id = $1 AND c.org_id = $2
+ORDER BY r.registered_at DESC
 `
 
-func (q *Queries) ListConsumerRegistrationsByTeam(ctx context.Context, consumerTeamID pgtype.UUID) ([]ConsumerRegistration, error) {
-	rows, err := q.db.Query(ctx, listConsumerRegistrationsByTeam, consumerTeamID)
+type ListContractConsumersInOrgParams struct {
+	ContractID pgtype.UUID
+	OrgID      pgtype.UUID
+}
+
+type ListContractConsumersInOrgRow struct {
+	ID               pgtype.UUID
+	ContractID       pgtype.UUID
+	ConsumerTeamID   pgtype.UUID
+	TeamDisplayName  string
+	Status           string
+	UsageDescription pgtype.Text
+	RegisteredAt     pgtype.Timestamptz
+}
+
+func (q *Queries) ListContractConsumersInOrg(ctx context.Context, arg ListContractConsumersInOrgParams) ([]ListContractConsumersInOrgRow, error) {
+	rows, err := q.db.Query(ctx, listContractConsumersInOrg, arg.ContractID, arg.OrgID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ConsumerRegistration
+	var items []ListContractConsumersInOrgRow
 	for rows.Next() {
-		var i ConsumerRegistration
+		var i ListContractConsumersInOrgRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.ContractID,
 			&i.ConsumerTeamID,
-			&i.ApprovedBy,
+			&i.TeamDisplayName,
 			&i.Status,
 			&i.UsageDescription,
 			&i.RegisteredAt,
-			&i.ApprovedAt,
 		); err != nil {
 			return nil, err
 		}

@@ -20,12 +20,25 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/ratifydata/ratify/internal/apperrors"
 )
 
+// contextUUID accepts IDs supplied by both JWT and API key authentication.
+func contextUUID(value any) (pgtype.UUID, bool) {
+	switch id := value.(type) {
+	case pgtype.UUID:
+		return id, true
+	case uuid.UUID:
+		return pgtype.UUID{Bytes: id, Valid: id != uuid.Nil}, true
+	default:
+		return pgtype.UUID{}, false
+	}
+}
+
 func ValidateOrgId(ctx context.Context) (pgtype.UUID, error) {
-	orgID, ok := ctx.Value("OrgID").(pgtype.UUID)
+	orgID, ok := contextUUID(ctx.Value("OrgID"))
 	if !ok {
 		slog.Error("OrgID missing from context")
 		return pgtype.UUID{}, &apperrors.BadRequestError{Err: fmt.Errorf("OrgID missing from context")}
@@ -39,7 +52,7 @@ func ValidateOrgId(ctx context.Context) (pgtype.UUID, error) {
 }
 
 func ValidateUserId(ctx context.Context) (pgtype.UUID, error) {
-	userID, ok := ctx.Value("UserID").(pgtype.UUID)
+	userID, ok := contextUUID(ctx.Value("UserID"))
 	if !ok {
 		slog.Error("UserID missing from context")
 		return pgtype.UUID{}, &apperrors.BadRequestError{Err: fmt.Errorf("UserID missing from context")}

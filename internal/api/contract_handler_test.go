@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/ratifydata/ratify/internal/auth"
+	"github.com/ratifydata/ratify/internal/config"
 	"github.com/ratifydata/ratify/internal/contract"
 	sqlc "github.com/ratifydata/ratify/internal/db/generated"
 	"github.com/ratifydata/ratify/internal/schema"
@@ -363,6 +364,121 @@ func TestReadContractHandlers(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	t.Run("consumer routes", func(t *testing.T) {
+		cfg := &config.Config{JWTSecret: "test-consumers-secret"}
+		router := NewRouter(containers.Internal.Pool, cfg)
+		actor, err := q.CreateUser(ctx, sqlc.CreateUserParams{OrgID: org.ID, Email: "consumer@example.com", IsActive: true})
+		require.NoError(t, err)
+		token, err := auth.GenerateJWT(uuid.UUID(actor.ID.Bytes), uuid.UUID(org.ID.Bytes), cfg.JWTSecret)
+		require.NoError(t, err)
+		send := func(method, path, body string, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, want, rec.Code, rec.Body.String())
+			return rec
+		}
+		path := "/api/v1/contracts/" + draft.ID.String() + "/consumers"
+		consumer, err := q.CreateTeam(t.Context(), sqlc.CreateTeamParams{OrgID: org.ID, Name: "Analytics"})
+		require.NoError(t, err)
+		send(http.MethodGet, "/api/v1/contracts/invalid/consumers", "", http.StatusBadRequest)
+		send(http.MethodDelete, path+"/invalid", "", http.StatusBadRequest)
+		send(http.MethodPost, path, `{"team_id":"invalid"}`, http.StatusBadRequest)
+		body := `{"team_id":"` + consumer.ID.String() + `"}`
+		send(http.MethodPost, path, body, http.StatusForbidden)
+		_, err = q.CreateTeamMember(ctx, sqlc.CreateTeamMemberParams{TeamID: consumer.ID, UserID: actor.ID, Role: "member"})
+		require.NoError(t, err)
+		send(http.MethodPost, path, `{"contract_id":"`+uuid.NewString()+`","team_id":"`+consumer.ID.String()+`","usage_description":"Reports"}`, http.StatusCreated)
+		send(http.MethodPost, path, body, http.StatusConflict)
+		var response struct {
+			Body []contract.ConsumerRegistrationModel `json:"body"`
+		}
+		rec := send(http.MethodGet, path, "", http.StatusOK)
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+		require.Len(t, response.Body, 1)
+		require.Equal(t, draft.ID, response.Body[0].ContractID)
+		require.Equal(t, consumer.ID, response.Body[0].ConsumerTeamID)
+		require.Equal(t, "Analytics", response.Body[0].TeamDisplayName)
+		require.Equal(t, "pending", response.Body[0].Status)
+		registrationID := response.Body[0].ID.String()
+		rec = send(http.MethodGet, path+"/"+registrationID, "", http.StatusOK)
+		assertTeamResponse(t, rec, http.StatusOK, Response{Status: "ok", Body: contract.GetConsumer{ConsumerRegistrationModel: response.Body[0]}})
+		send(http.MethodGet, path+"/invalid", "", http.StatusBadRequest)
+		send(http.MethodGet, "/api/v1/contracts/invalid/consumers/"+registrationID, "", http.StatusBadRequest)
+		send(http.MethodGet, path+"/"+uuid.NewString(), "", http.StatusNotFound)
+		send(http.MethodGet, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+registrationID, "", http.StatusNotFound)
+		send(http.MethodDelete, path+"/"+response.Body[0].ID.String(), "", http.StatusNotFound)
+		send(http.MethodDelete, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+consumer.ID.String(), "", http.StatusNotFound)
+		send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusForbidden)
+		approvalPath := path + "/" + registrationID + "/approve"
+		decision := `{"approved":true}`
+		send(http.MethodPost, approvalPath, `{}`, http.StatusBadRequest)
+		send(http.MethodPost, approvalPath, decision, http.StatusForbidden)
+		_, err = q.CreateTeamMember(ctx, sqlc.CreateTeamMemberParams{TeamID: team.ID, UserID: actor.ID, Role: "member"})
+		require.NoError(t, err)
+		send(http.MethodPost, "/api/v1/contracts/"+uuid.NewString()+"/consumers/"+registrationID+"/approve", decision, http.StatusNotFound)
+		_, err = containers.Internal.Pool.Exec(ctx, `ALTER TABLE audit_events ADD CONSTRAINT reject_approval CHECK (event_type <> 'consumer.approved') NOT VALID`)
+		require.NoError(t, err)
+		send(http.MethodPost, approvalPath, decision, http.StatusInternalServerError)
+		_, err = containers.Internal.Pool.Exec(ctx, `ALTER TABLE audit_events DROP CONSTRAINT reject_approval`)
+		require.NoError(t, err)
+		afterFailure, err := q.GetConsumerRegistration(ctx, response.Body[0].ID)
+		require.NoError(t, err)
+		require.Equal(t, "pending", afterFailure.Status)
+		require.False(t, afterFailure.ApprovedBy.Valid)
+		send(http.MethodPost, approvalPath, decision, http.StatusNoContent)
+		send(http.MethodPost, approvalPath, decision, http.StatusConflict)
+		// Force an audit failure for an authorized actor in this disposable database.
+		_, err = containers.Internal.Pool.Exec(ctx, `ALTER TABLE audit_events ADD CONSTRAINT reject_deregistration CHECK (event_type <> 'consumer.deregistered') NOT VALID`)
+		require.NoError(t, err)
+		send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusInternalServerError)
+		_, err = containers.Internal.Pool.Exec(ctx, `ALTER TABLE audit_events DROP CONSTRAINT reject_deregistration`)
+		require.NoError(t, err)
+		afterDecision, err := q.GetConsumerRegistration(ctx, response.Body[0].ID)
+		require.NoError(t, err)
+		require.Equal(t, "approved", afterDecision.Status)
+		require.Equal(t, actor.ID, afterDecision.ApprovedBy)
+		rec = send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusNoContent)
+		require.Empty(t, rec.Body.String())
+		send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusConflict)
+		stored, err := q.GetConsumerRegistration(t.Context(), response.Body[0].ID)
+		require.NoError(t, err)
+		require.Equal(t, "deregistered", stored.Status)
+		events, err := q.ListAuditEventsByEntity(ctx, sqlc.ListAuditEventsByEntityParams{EntityType: "consumer_deregistration", EntityID: consumer.ID})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, actor.ID, events[0].ActorUserID)
+		require.Equal(t, "consumer.deregistered", events[0].EventType)
+		var payload map[string]string
+		require.NoError(t, json.Unmarshal(events[0].EventData, &payload))
+		require.Equal(t, draft.ID.String(), payload["contract_id"])
+		require.Equal(t, consumer.ID.String(), payload["consumer_team_id"])
+		send(http.MethodPost, path, body, http.StatusCreated)
+		approved, err := q.GetConsumerRegistration(ctx, stored.ID)
+		require.NoError(t, err)
+		require.Equal(t, "approved", approved.Status)
+		require.Equal(t, actor.ID, approved.ApprovedBy)
+		require.True(t, approved.ApprovedAt.Valid)
+		send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusNoContent)
+		_, err = q.RemoveTeamMember(ctx, sqlc.RemoveTeamMemberParams{TeamID: team.ID, UserID: actor.ID})
+		require.NoError(t, err)
+		send(http.MethodPost, path, body, http.StatusCreated)
+		reopened, err := q.GetConsumerRegistration(ctx, stored.ID)
+		require.NoError(t, err)
+		require.Equal(t, "pending", reopened.Status)
+		require.False(t, reopened.ApprovedAt.Valid)
+		require.False(t, reopened.ApprovedBy.Valid)
+		send(http.MethodDelete, path+"/"+consumer.ID.String(), "", http.StatusForbidden)
+		registrations, err := q.ListAuditEventsByEntity(ctx, sqlc.ListAuditEventsByEntityParams{EntityType: "consumer_registration", EntityID: stored.ID})
+		require.NoError(t, err)
+		require.Len(t, registrations, 4)
+		require.Equal(t, "consumer.approved", registrations[2].EventType)
+		require.Equal(t, "consumer.registered", registrations[0].EventType)
+		require.Equal(t, actor.ID, registrations[0].ActorUserID)
+
+	})
 	t.Run("get contract", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/contracts/"+draft.ID.String(), nil).WithContext(ctx)
 		req.SetPathValue("id", draft.ID.String())

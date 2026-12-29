@@ -153,45 +153,6 @@ func (q *Queries) GetConsumerResponseByTokenHash(ctx context.Context, responseTo
 	return i, err
 }
 
-const listConsumerResponsesByProposal = `-- name: ListConsumerResponsesByProposal :many
-SELECT id, proposal_id, consumer_team_id, response_token_hash, response_type, rejection_reason, migration_days_requested, migration_notes, submitted_via_link, token_expires_at, responded_at, created_at FROM consumer_responses
-WHERE proposal_id = $1
-ORDER BY created_at
-`
-
-func (q *Queries) ListConsumerResponsesByProposal(ctx context.Context, proposalID pgtype.UUID) ([]ConsumerResponse, error) {
-	rows, err := q.db.Query(ctx, listConsumerResponsesByProposal, proposalID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ConsumerResponse
-	for rows.Next() {
-		var i ConsumerResponse
-		if err := rows.Scan(
-			&i.ID,
-			&i.ProposalID,
-			&i.ConsumerTeamID,
-			&i.ResponseTokenHash,
-			&i.ResponseType,
-			&i.RejectionReason,
-			&i.MigrationDaysRequested,
-			&i.MigrationNotes,
-			&i.SubmittedViaLink,
-			&i.TokenExpiresAt,
-			&i.RespondedAt,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listConsumerResponsesByTeam = `-- name: ListConsumerResponsesByTeam :many
 SELECT id, proposal_id, consumer_team_id, response_token_hash, response_type, rejection_reason, migration_days_requested, migration_notes, submitted_via_link, token_expires_at, responded_at, created_at FROM consumer_responses
 WHERE consumer_team_id = $1
@@ -229,6 +190,129 @@ func (q *Queries) ListConsumerResponsesByTeam(ctx context.Context, consumerTeamI
 		return nil, err
 	}
 	return items, nil
+}
+
+const listProposalResponsesWithTeam = `-- name: ListProposalResponsesWithTeam :many
+SELECT r.id, r.consumer_team_id, t.name AS team_display_name,
+       r.response_type, r.rejection_reason, r.migration_days_requested,
+       r.migration_notes, r.submitted_via_link, r.responded_at, r.created_at
+FROM consumer_responses r
+JOIN teams t ON t.id = r.consumer_team_id
+JOIN proposals p ON p.id = r.proposal_id
+JOIN contracts c ON c.id = p.contract_id AND c.org_id = t.org_id
+WHERE r.proposal_id = $1 AND c.org_id = $2
+  AND EXISTS (
+      SELECT 1 FROM team_members m
+      WHERE m.user_id = $3 AND m.deleted_at IS NULL
+        AND m.team_id IN (c.producer_team_id, r.consumer_team_id)
+  )
+ORDER BY r.created_at, r.id
+`
+
+type ListProposalResponsesWithTeamParams struct {
+	ProposalID pgtype.UUID
+	OrgID      pgtype.UUID
+	UserID     pgtype.UUID
+}
+
+type ListProposalResponsesWithTeamRow struct {
+	ID                     pgtype.UUID
+	ConsumerTeamID         pgtype.UUID
+	TeamDisplayName        string
+	ResponseType           pgtype.Text
+	RejectionReason        pgtype.Text
+	MigrationDaysRequested pgtype.Int4
+	MigrationNotes         pgtype.Text
+	SubmittedViaLink       bool
+	RespondedAt            pgtype.Timestamptz
+	CreatedAt              pgtype.Timestamptz
+}
+
+func (q *Queries) ListProposalResponsesWithTeam(ctx context.Context, arg ListProposalResponsesWithTeamParams) ([]ListProposalResponsesWithTeamRow, error) {
+	rows, err := q.db.Query(ctx, listProposalResponsesWithTeam, arg.ProposalID, arg.OrgID, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListProposalResponsesWithTeamRow
+	for rows.Next() {
+		var i ListProposalResponsesWithTeamRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ConsumerTeamID,
+			&i.TeamDisplayName,
+			&i.ResponseType,
+			&i.RejectionReason,
+			&i.MigrationDaysRequested,
+			&i.MigrationNotes,
+			&i.SubmittedViaLink,
+			&i.RespondedAt,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const submitConsumerResponse = `-- name: SubmitConsumerResponse :execrows
+INSERT INTO consumer_responses (
+    proposal_id, consumer_team_id, response_type, rejection_reason,
+    migration_days_requested, migration_notes, responded_at
+)
+SELECT p.id, t.id, $1::text, $2::text,
+       $3::int, $4::text, clock_timestamp()
+FROM proposals p
+JOIN contracts c ON c.id = p.contract_id
+JOIN consumer_registrations cr ON cr.contract_id = c.id AND cr.status = 'approved'
+JOIN teams t ON t.id = cr.consumer_team_id AND t.org_id = c.org_id
+JOIN team_members m ON m.team_id = t.id AND m.deleted_at IS NULL
+JOIN users u ON u.id = m.user_id AND u.org_id = c.org_id AND u.is_active
+WHERE p.id = $5 AND c.org_id = $6
+  AND t.id = $7 AND u.id = $8
+  AND p.status = 'open' AND p.deadline > NOW()
+FOR SHARE OF p, cr, m, u
+ON CONFLICT (proposal_id, consumer_team_id) DO UPDATE SET
+    response_type = EXCLUDED.response_type,
+    rejection_reason = EXCLUDED.rejection_reason,
+    migration_days_requested = EXCLUDED.migration_days_requested,
+    migration_notes = EXCLUDED.migration_notes,
+    submitted_via_link = false,
+    response_token_hash = NULL,
+    token_expires_at = NULL,
+    responded_at = clock_timestamp()
+`
+
+type SubmitConsumerResponseParams struct {
+	ResponseType           string
+	RejectionReason        pgtype.Text
+	MigrationDaysRequested pgtype.Int4
+	MigrationNotes         pgtype.Text
+	ProposalID             pgtype.UUID
+	OrgID                  pgtype.UUID
+	TeamID                 pgtype.UUID
+	UserID                 pgtype.UUID
+}
+
+func (q *Queries) SubmitConsumerResponse(ctx context.Context, arg SubmitConsumerResponseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, submitConsumerResponse,
+		arg.ResponseType,
+		arg.RejectionReason,
+		arg.MigrationDaysRequested,
+		arg.MigrationNotes,
+		arg.ProposalID,
+		arg.OrgID,
+		arg.TeamID,
+		arg.UserID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateConsumerResponse = `-- name: UpdateConsumerResponse :one
